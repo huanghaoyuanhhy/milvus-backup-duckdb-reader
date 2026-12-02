@@ -1,4 +1,4 @@
-# duckdb-milvus-backup
+# milvus-backup-duckdb-reader
 
 A DuckDB extension for reading [Milvus](https://github.com/milvus-io/milvus) backups with SQL. Point it at a backup directory — on local disk or `s3://` — and inspect collections, schemas, and row data before (or instead of) restoring it into a running Milvus instance.
 
@@ -15,7 +15,7 @@ Looking inside a backup the normal way means restoring it first: a running Milvu
 
 ## Quick Start
 
-Download the prebuilt extension for your platform from the [v0.1.1 release](https://github.com/huanghaoyuanhhy/duckdb-milvus-backup/releases/tag/v0.1.1) and rename it to `milvus_backup.duckdb_extension` — DuckDB derives the extension's entry point from the file name, so the loaded file must carry exactly this name. The release is pinned to DuckDB **v2.0.1** exactly (the extension targets the unstable C API v2, so it loads only in this version):
+Download the prebuilt extension for your platform from the [v0.1.1 release](https://github.com/zilliztech/milvus-backup-duckdb-reader/releases/tag/v0.1.1) and rename it to `milvus_backup.duckdb_extension` — DuckDB derives the extension's entry point from the file name, so the loaded file must carry exactly this name. The release is pinned to DuckDB **v2.0.1** exactly (the extension targets the unstable C API v2, so it loads only in this version):
 
 | Asset | Platform |
 |---|---|
@@ -59,8 +59,8 @@ SELECT milvus_backup_version();
 You need a Rust toolchain, Python 3 with venv support, Make, and Git to build, plus the DuckDB **v2.0.1** CLI to load the result. The CLI version must match the extension's target version exactly — download it from the [DuckDB v2.0.1 release](https://github.com/duckdb/duckdb/releases/tag/v2.0.1) and put it on your `PATH` (or at `./build/duckdb`; the CLI is not produced by the extension build).
 
 ```shell
-git clone --recurse-submodules <repo-url>
-cd duckdb-milvus-backup
+git clone --recurse-submodules https://github.com/zilliztech/milvus-backup-duckdb-reader.git
+cd milvus-backup-duckdb-reader
 
 # Creates a Python venv, installs the DuckDB v2.0.1 test client, detects the platform
 DUCKDB_TEST_VERSION=v2.0.1 make configure

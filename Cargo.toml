@@ -7,6 +7,8 @@ resolver = "3"
 version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/zilliztech/milvus-backup-duckdb-reader"
+homepage = "https://github.com/zilliztech/milvus-backup-duckdb-reader"
 
 [workspace.dependencies]
 duckdb-neo = { version = "~0.20001.0", features = ["build-extension"] }

@@ -3,6 +3,8 @@ name = "milvus_backup_core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 duckdb-neo.workspace = true

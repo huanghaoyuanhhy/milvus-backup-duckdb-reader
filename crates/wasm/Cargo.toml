@@ -3,6 +3,8 @@ name = "milvus_backup_wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [lib]
 name = "milvus_backup"
