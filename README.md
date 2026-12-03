@@ -50,7 +50,6 @@ Grab the binary for your platform from the [v0.1.1 release](https://github.com/z
 | macOS (Apple silicon) | [`milvus_backup-0.1.1-duckdb2.0.1-osx_arm64.duckdb_extension`](https://github.com/zilliztech/milvus-backup-duckdb-reader/releases/download/v0.1.1/milvus_backup-0.1.1-duckdb2.0.1-osx_arm64.duckdb_extension) |
 | Linux (x86_64) | [`milvus_backup-0.1.1-duckdb2.0.1-linux_amd64.duckdb_extension`](https://github.com/zilliztech/milvus-backup-duckdb-reader/releases/download/v0.1.1/milvus_backup-0.1.1-duckdb2.0.1-linux_amd64.duckdb_extension) |
 | Linux (arm64) | [`milvus_backup-0.1.1-duckdb2.0.1-linux_arm64.duckdb_extension`](https://github.com/zilliztech/milvus-backup-duckdb-reader/releases/download/v0.1.1/milvus_backup-0.1.1-duckdb2.0.1-linux_arm64.duckdb_extension) |
-| Windows (x86_64) | [`milvus_backup-0.1.1-duckdb2.0.1-windows_amd64.duckdb_extension`](https://github.com/zilliztech/milvus-backup-duckdb-reader/releases/download/v0.1.1/milvus_backup-0.1.1-duckdb2.0.1-windows_amd64.duckdb_extension) |
 
 Rename the asset (and on macOS, clear the browser quarantine attribute once):
 
