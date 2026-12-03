@@ -47,14 +47,14 @@ FROM milvus_backups('test/fixtures/backups') WHERE name = 'beta';
 ----
 [db1, db2]	[db1.messages, db1.users]	2	1	7	1	1	455999000000000000
 
-# gamma: snapshot backups have no partition/segment level (provably zero, but
-# num_rows is genuinely unknown), and no delta logs; created_at falls back to
-# the collection's backup_physical_timestamp (seconds).
+# gamma: snapshot backup whose bundle metadata JSON is absent on disk, so
+# partition/segment/row/delete metadata stay unknown (NULL); created_at falls
+# back to the collection's backup_physical_timestamp (seconds).
 query TIIIII
-SELECT format, partition_count, segment_count, (num_rows_inserted IS NULL)::INT, has_delete_logs::INT, epoch_ms(created_at)
+SELECT format, (partition_count IS NULL)::INT, (segment_count IS NULL)::INT, (num_rows_inserted IS NULL)::INT, (has_delete_logs IS NULL)::INT, epoch_ms(created_at)
 FROM milvus_backups('test/fixtures/backups') WHERE name = 'gamma';
 ----
-snapshot	0	0	1	0	1761830400000
+snapshot	1	1	1	1	1761830400000
 
 # clean: stub `deltalogs: [{}]` entries do not count as deletes; unknown
 # fields stay NULL.

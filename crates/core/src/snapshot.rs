@@ -36,18 +36,14 @@ use serde::Deserialize;
 use duckdb_neo::{Error, Result, file::FileSystem};
 
 use crate::avro::{self, AvroValue};
-use crate::meta::{parse_json, read_required};
-use crate::scan::{BinlogRef, FieldBinlog, SegmentFile, SegmentTask};
+use crate::meta::{BinlogRef, FieldBinlog, parse_json, read_required};
+use crate::scan::{SegmentFile, SegmentTask};
 
 /// `CollectionBackupInfo.snapshot_backup` (milvus-backup `core/proto/backup.proto`).
 #[derive(Deserialize)]
 pub(crate) struct SnapshotBackupInfo {
     /// Bundle metadata JSON, relative to the backup directory.
     metadata_path: Option<String>,
-    #[allow(dead_code)]
-    total_files: Option<i64>,
-    #[allow(dead_code)]
-    total_bytes: Option<i64>,
 }
 
 /// protojson serializes int64 as strings; numbers appear in hand-written or

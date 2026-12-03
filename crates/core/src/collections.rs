@@ -1,24 +1,12 @@
-//! `milvus_backup_collections(root_path, backup_name)` — one row per
-//! collection stored inside a single Milvus backup.
-//!
-//! Two overloads share one row layout: the two-key form locates the backup as
-//! `{root_path}/{backup_name}`, the single-argument form takes the backup
-//! directory itself and looks directly under it. Neither globs. Rows come
-//! from `collection_meta.json`; partition/segment aggregates come from
-//! `partition_meta.json`/`segment_meta.json` attributed by collection id
-//! (falling back to the owning partition when a segment omits it). Old
-//! backups without ids on those entries cannot attribute anything, so the
-//! affected columns stay NULL rather than claiming zero — the same
-//! "unknown is NULL" rule as `milvus_backups`.
+//! `milvus_backup_collections(root_path, backup_name)` and
+//! `milvus_backup_collections(path)` — one row per collection inside a single
+//! Milvus backup.
 
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde::Deserialize;
-
 use duckdb_neo::{
-    AsDuckDB, DuckDBType, Error, Result,
+    AsDuckDB, DuckDBType, Result,
     bind_arguments::BindArguments,
     connection::Context,
     data_chunk::DataChunk,
@@ -33,23 +21,17 @@ use duckdb_neo::{
 };
 
 use crate::meta::{
-    backup_dir, constant_string, normalize_root, parse_json, read_full_meta_l0, read_infos,
-    read_required,
+    BackupMeta, CollectionMeta, CollectionStats, IndexMeta, LevelAttribution, backup_dir,
+    constant_string, normalize_root, read_backup_meta, read_required_collections,
 };
+use crate::schema::{consistency_level_name, data_type_name};
 
-pub(crate) struct CollectionsFunction;
-
-/// Single-argument overload: the path is the backup directory itself.
-pub(crate) struct CollectionsAtPathFunction;
+pub(crate) struct CollectionsFunction {
+    at_path: bool,
+}
 
 pub(crate) struct BindData {
-    /// The `milvus_backups` join key: the addressed backup name for the
-    /// two-key form, the name recorded in backup_meta.json for the
-    /// single-argument form (NULL when the meta omits it).
     backup_name: Option<String>,
-    /// Fully materialized rows. Parsing happens at bind so each exec call is
-    /// a pure emission of one already-parsed row instead of re-reading the
-    /// same meta files per row.
     rows: Vec<CollectionRow>,
 }
 
@@ -57,13 +39,10 @@ pub(crate) struct GlobalState {
     next_collection: AtomicUsize,
 }
 
-// One collection = one row, claimed from the shared counter like backups.
-type LocalState = ();
-
 impl TableFunctionCallbacks for CollectionsFunction {
     type BindData = BindData;
     type GlobalState = GlobalState;
-    type LocalState = LocalState;
+    type LocalState = ();
 
     fn bind(
         &self,
@@ -71,19 +50,27 @@ impl TableFunctionCallbacks for CollectionsFunction {
         arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
-        let root = normalize_root(constant_string(&arguments, 0, "root_path")?);
-        let backup_name = constant_string(&arguments, 1, "backup_name")?;
-        let dir = backup_dir(&root, &backup_name)?;
-        bind_backup_dir(context, &dir, Some(backup_name), bind_handle)
+        let (dir, provided_name) = if self.at_path {
+            let path = normalize_root(constant_string(&arguments, 0, "path")?);
+            (path, None)
+        } else {
+            let root = normalize_root(constant_string(&arguments, 0, "root_path")?);
+            let backup_name = constant_string(&arguments, 1, "backup_name")?;
+            let dir = backup_dir(&root, &backup_name)?;
+            (dir, Some(backup_name))
+        };
+        bind_backup_dir(context, &dir, provided_name, bind_handle)
     }
 
     fn init_global_state(
         &self,
-        context: &Context,
-        bind_data: &Self::BindData,
-        column_data: InitColumnData<'_>,
+        _context: &Context,
+        _bind_data: &Self::BindData,
+        _column_data: InitColumnData<'_>,
     ) -> Result<Option<Self::GlobalState>> {
-        init_global(context, bind_data, column_data)
+        Ok(Some(GlobalState {
+            next_collection: AtomicUsize::new(0),
+        }))
     }
 
     fn max_threads(
@@ -98,82 +85,76 @@ impl TableFunctionCallbacks for CollectionsFunction {
 
     fn exec(
         &self,
-        context: &Context,
-        bind_data: &Self::BindData,
-        local_state: Option<&mut Self::LocalState>,
-        global_state: Option<&Self::GlobalState>,
-        output: &mut DataChunk<'_>,
-        column_info: ExecColumnInfo<'_>,
-    ) -> Result<()> {
-        exec_rows(
-            context,
-            bind_data,
-            local_state,
-            global_state,
-            output,
-            column_info,
-        )
-    }
-}
-
-impl TableFunctionCallbacks for CollectionsAtPathFunction {
-    type BindData = BindData;
-    type GlobalState = GlobalState;
-    type LocalState = LocalState;
-
-    fn bind(
-        &self,
-        context: &Context,
-        arguments: BindArguments<'_>,
-        bind_handle: BindFunctionHandle<'_>,
-    ) -> Result<Self::BindData> {
-        let path = normalize_root(constant_string(&arguments, 0, "path")?);
-        bind_backup_dir(context, &path, None, bind_handle)
-    }
-
-    fn init_global_state(
-        &self,
-        context: &Context,
-        bind_data: &Self::BindData,
-        column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::GlobalState>> {
-        init_global(context, bind_data, column_data)
-    }
-
-    fn max_threads(
-        &self,
         _context: &Context,
         bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<Option<NonZeroUsize>> {
-        Ok(NonZeroUsize::new(bind_data.rows.len()))
-    }
-
-    fn exec(
-        &self,
-        context: &Context,
-        bind_data: &Self::BindData,
-        local_state: Option<&mut Self::LocalState>,
+        _local_state: Option<&mut Self::LocalState>,
         global_state: Option<&Self::GlobalState>,
         output: &mut DataChunk<'_>,
-        column_info: ExecColumnInfo<'_>,
+        _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
-        exec_rows(
-            context,
-            bind_data,
-            local_state,
-            global_state,
-            output,
-            column_info,
-        )
+        let claimed = global_state
+            .expect("global state is always created by init_global_state")
+            .next_collection
+            .fetch_add(1, Ordering::SeqCst);
+
+        if claimed >= bind_data.rows.len() {
+            output.get_vector_at_mut::<String>(0)?.set_size(0)?;
+            return Ok(());
+        }
+
+        let row = &bind_data.rows[claimed];
+
+        macro_rules! write_column {
+            ($index:expr, $ty:ty, $value:expr) => {{
+                let mut vector = output.get_vector_at_mut::<$ty>($index)?;
+                vector.set_size(1)?;
+                vector.writer()?.set_option(0, $value)?;
+            }};
+        }
+
+        write_column!(0, String, bind_data.backup_name.as_deref());
+        write_column!(1, String, row.db_name.as_deref());
+        write_column!(2, String, row.collection_name.as_deref());
+        write_column!(3, i64, row.collection_id.as_ref());
+        write_column!(4, u64, row.backup_timestamp.as_ref());
+        write_column!(5, u64, row.backup_physical_timestamp.as_ref());
+        write_column!(6, i64, row.shards_num.as_ref());
+        write_column!(7, String, row.consistency_level.as_deref());
+        write_column!(8, i64, row.size_bytes.as_ref());
+        write_column!(9, i64, row.stats.partition_count.as_ref());
+        write_column!(10, i64, row.stats.segment_count.as_ref());
+        write_column!(11, i64, row.stats.num_rows_inserted.as_ref());
+        write_column!(12, bool, row.stats.has_delete_logs.as_ref());
+        write_column!(13, bool, row.has_index.as_ref());
+
+        macro_rules! write_struct_list {
+            ($index:expr, $ty:ty, $values:expr) => {{
+                let mut vector = output.get_vector_at_mut::<List<$ty>>($index)?;
+                vector.set_size(1)?;
+                match $values {
+                    Some(items) => {
+                        vector.set_child_size(items.len())?;
+                        vector
+                            .list_writer()?
+                            .set_elements(0, items.iter().map(Some))?;
+                    }
+                    None => {
+                        vector.set_child_size(0)?;
+                        vector.list_writer()?.set_null(0)?;
+                    }
+                }
+            }};
+        }
+
+        write_string_list(output, 14, row.aliases.as_deref())?;
+        write_string_list(output, 15, row.stats.partition_names.as_deref())?;
+        write_struct_list!(16, IndexMeta, row.indexes.as_deref());
+        write_struct_list!(17, FieldEntry, row.fields.as_deref());
+
+        Ok(())
     }
 }
 
-/// Shared bind tail for both overloads: everything after the backup
-/// directory is known. `provided_name` is the two-key form's argument; the
-/// single-argument form passes `None` and falls back to the name recorded in
-/// backup_meta.json.
 fn bind_backup_dir(
     context: &Context,
     dir: &str,
@@ -181,65 +162,25 @@ fn bind_backup_dir(
     bind_handle: BindFunctionHandle<'_>,
 ) -> Result<BindData> {
     let fs = FileSystem::new(context)?;
-
-    // backup_meta.json is the writer's "this is a backup" marker
-    // (milvus-backup's own Exist() checks it); read it for a precise
-    // not-found error and the backup-level fallbacks.
-    let backup_meta_path = format!("{dir}/meta/backup_meta.json");
-    if !fs.exists(&backup_meta_path)? {
-        return Err(Error::invalid_input(format!(
-            "backup not found: {dir}; expected a backup directory containing \
-             meta/backup_meta.json, or use milvus_backup_collections(root_path, backup_name)"
-        )));
-    }
-    let backup_meta: BackupMeta =
-        parse_json(&read_required(&fs, &backup_meta_path)?, &backup_meta_path)?;
-
-    // collection_meta.json is written by every format (snapshot included),
-    // so its absence means a corrupt backup, not an empty one.
-    let mut colls: Vec<CollectionInfo> = read_infos(&fs, dir, "collection_meta")?.ok_or_else(
-        || Error::invalid_input(format!("file not found: {dir}/meta/collection_meta.json")),
+    let backup_meta = read_backup_meta(
+        &fs,
+        dir,
+        Some("milvus_backup_collections(root_path, backup_name)"),
     )?;
-    // Newer writers record L0 segments only in full_meta.json; merge them in
-    // so has_delete_logs stays truthful.
-    {
-        let l0_by_collection = read_full_meta_l0(&fs, dir)?;
-        for coll in colls.iter_mut() {
-            if coll.l0_segments.is_none() {
-                if let Some(collection_id) = coll.collection_id {
-                    coll.l0_segments = l0_by_collection.get(&collection_id).cloned();
-                }
-            }
-        }
-    }
-    // Snapshot-format collections: read the cheap counts their bundle
-    // metadata JSON declares (manifest count, partition map). Metadata-only —
-    // the per-segment avro manifests stay unread here.
-    if backup_meta.format.as_deref() == Some("snapshot") {
-        for coll in colls.iter_mut() {
-            let Some(snapshot_backup) = &coll.snapshot_backup else {
-                continue;
-            };
-            match crate::snapshot::count_bundle(&fs, dir, snapshot_backup) {
-                Ok(counts) => {
-                    coll.bundle_partition_count = counts.partition_count;
-                    coll.bundle_segment_count = Some(counts.segment_count);
-                    coll.bundle_partition_names = counts.partition_names;
-                }
-                // A missing or unreadable bundle stays "unknown" rather than
-                // failing the whole inventory; scan surfaces the real error.
-                Err(_) => {}
-            }
-        }
-    }
-    let partitions = read_infos(&fs, dir, "partition_meta")?;
-    let segments = read_infos(&fs, dir, "segment_meta")?;
+    let is_snapshot = backup_meta.is_snapshot();
+    let colls = read_required_collections(&fs, dir, is_snapshot)?;
+    let levels = if is_snapshot {
+        None
+    } else {
+        Some(LevelAttribution::load(&fs, dir)?)
+    };
 
-    let rows = build_rows(&backup_meta, colls, partitions, segments);
+    let rows: Vec<CollectionRow> = colls
+        .into_iter()
+        .map(|coll| build_row(&fs, dir, &backup_meta, levels.as_ref(), coll))
+        .collect();
 
     bind_handle.set_cardinality(rows.len(), true)?;
-    // Threads claim collections from a shared counter, so arrival order
-    // varies; users who need a stable order write ORDER BY.
     bind_handle.set_order(OrderPreservation::None)?;
 
     bind_handle.add_result_column("backup_name", &String::logical_type(context)?)?;
@@ -258,130 +199,35 @@ fn bind_backup_dir(
     bind_handle.add_result_column("has_index", &bool::logical_type(context)?)?;
     bind_handle.add_result_column("aliases", &List::<String>::logical_type(context)?)?;
     bind_handle.add_result_column("partition_names", &List::<String>::logical_type(context)?)?;
-    bind_handle.add_result_column("indexes", &List::<IndexEntry>::logical_type(context)?)?;
+    bind_handle.add_result_column("indexes", &List::<IndexMeta>::logical_type(context)?)?;
     bind_handle.add_result_column("fields", &List::<FieldEntry>::logical_type(context)?)?;
 
     let backup_name = provided_name.or(backup_meta.name);
     Ok(BindData { backup_name, rows })
 }
 
-/// Shared init for both overloads.
-fn init_global(
-    _context: &Context,
-    _bind_data: &BindData,
-    _column_data: InitColumnData<'_>,
-) -> Result<Option<GlobalState>> {
-    Ok(Some(GlobalState {
-        next_collection: AtomicUsize::new(0),
-    }))
-}
-
-/// Shared exec for both overloads: emit the claimed row.
-fn exec_rows(
-    _context: &Context,
-    bind_data: &BindData,
-    _local_state: Option<&mut LocalState>,
-    global_state: Option<&GlobalState>,
+fn write_string_list(
     output: &mut DataChunk<'_>,
-    _column_info: ExecColumnInfo<'_>,
+    index: usize,
+    values: Option<&[String]>,
 ) -> Result<()> {
-    let claimed = global_state
-        .expect("global state is always created by init_global_state")
-        .next_collection
-        .fetch_add(1, Ordering::SeqCst);
-
-    if claimed >= bind_data.rows.len() {
-        output.get_vector_at_mut::<String>(0)?.set_size(0)?;
-        return Ok(());
-    }
-
-    let row = &bind_data.rows[claimed];
-
-    macro_rules! write_column {
-        ($index:expr, $ty:ty, $value:expr) => {{
-            let mut vector = output.get_vector_at_mut::<$ty>($index)?;
-            vector.set_size(1)?;
-            vector.writer()?.set_option(0, $value)?;
-        }};
-    }
-
-    write_column!(0, String, bind_data.backup_name.as_deref());
-    write_column!(1, String, row.db_name.as_deref());
-    write_column!(2, String, row.collection_name.as_deref());
-    write_column!(3, i64, row.collection_id.as_ref());
-    write_column!(4, u64, row.backup_timestamp.as_ref());
-    write_column!(5, u64, row.backup_physical_timestamp.as_ref());
-    write_column!(6, i64, row.shards_num.as_ref());
-    write_column!(7, String, row.consistency_level.as_deref());
-    write_column!(8, i64, row.size_bytes.as_ref());
-    write_column!(9, i64, row.partition_count.as_ref());
-    write_column!(10, i64, row.segment_count.as_ref());
-    write_column!(11, i64, row.num_rows_inserted.as_ref());
-    write_column!(12, bool, row.has_delete_logs.as_ref());
-    write_column!(13, bool, row.has_index.as_ref());
-
-    // LIST columns: None = the level data itself is unknown; [] would
-    // mean "provably empty".
-    let mut write_string_list = |index: usize, values: Option<&Vec<String>>| -> Result<()> {
-        let mut vector = output.get_vector_at_mut::<List<String>>(index)?;
-        vector.set_size(1)?;
-        match values {
-            Some(names) => {
-                vector.set_child_size(names.len())?;
-                vector
-                    .list_writer()?
-                    .set_elements(0, names.iter().map(|name| Some(name.as_str())))?;
-            }
-            None => {
-                vector.set_child_size(0)?;
-                vector.list_writer()?.set_null(0)?;
-            }
+    let mut vector = output.get_vector_at_mut::<List<String>>(index)?;
+    vector.set_size(1)?;
+    match values {
+        Some(names) => {
+            vector.set_child_size(names.len())?;
+            vector
+                .list_writer()?
+                .set_elements(0, names.iter().map(|name| Some(name.as_str())))?;
         }
-        Ok(())
-    };
-    write_string_list(14, row.aliases.as_ref())?;
-    write_string_list(15, row.partition_names.as_ref())?;
-
-    // LIST(STRUCT) columns.
-    {
-        let mut vector = output.get_vector_at_mut::<List<IndexEntry>>(16)?;
-        vector.set_size(1)?;
-        match row.indexes.as_ref() {
-            Some(indexes) => {
-                vector.set_child_size(indexes.len())?;
-                vector
-                    .list_writer()?
-                    .set_elements(0, indexes.iter().map(Some))?;
-            }
-            None => {
-                vector.set_child_size(0)?;
-                vector.list_writer()?.set_null(0)?;
-            }
+        None => {
+            vector.set_child_size(0)?;
+            vector.list_writer()?.set_null(0)?;
         }
     }
-
-    {
-        let mut vector = output.get_vector_at_mut::<List<FieldEntry>>(17)?;
-        vector.set_size(1)?;
-        match row.fields.as_ref() {
-            Some(fields) => {
-                vector.set_child_size(fields.len())?;
-                vector
-                    .list_writer()?
-                    .set_elements(0, fields.iter().map(Some))?;
-            }
-            None => {
-                vector.set_child_size(0)?;
-                vector.list_writer()?.set_null(0)?;
-            }
-        }
-    }
-
     Ok(())
 }
 
-/// One materialized `milvus_backup_collections` row; `None` means the source
-/// field is absent or unknowable, not zero.
 struct CollectionRow {
     db_name: Option<String>,
     collection_name: Option<String>,
@@ -391,14 +237,10 @@ struct CollectionRow {
     shards_num: Option<i64>,
     consistency_level: Option<String>,
     size_bytes: Option<i64>,
-    partition_count: Option<i64>,
-    segment_count: Option<i64>,
-    num_rows_inserted: Option<i64>,
-    has_delete_logs: Option<bool>,
+    stats: CollectionStats,
     has_index: Option<bool>,
     aliases: Option<Vec<String>>,
-    partition_names: Option<Vec<String>>,
-    indexes: Option<Vec<IndexEntry>>,
+    indexes: Option<Vec<IndexMeta>>,
     fields: Option<Vec<FieldEntry>>,
 }
 
@@ -415,355 +257,54 @@ struct FieldEntry {
     is_dynamic: Option<bool>,
 }
 
-#[derive(AsDuckDB)]
-#[duckdb(writer)]
-struct IndexEntry {
-    index_name: Option<String>,
-    index_type: Option<String>,
-    field_name: Option<String>,
-}
-
-fn build_rows(
+fn build_row(
+    fs: &FileSystem,
+    dir: &str,
     backup_meta: &BackupMeta,
-    colls: Vec<CollectionInfo>,
-    partitions: Option<Vec<PartitionInfo>>,
-    segments: Option<Vec<SegmentInfo>>,
-) -> Vec<CollectionRow> {
-    // The proto documents empty/absent format as the binlog format.
-    let is_snapshot = backup_meta.format.as_deref() == Some("snapshot");
-
-    // partition id -> collection id, for segments that omit their own
-    // collection id.
-    let partition_owner: HashMap<i64, i64> = partitions
-        .iter()
-        .flatten()
-        .filter_map(|partition| Some((partition.partition_id?, partition.collection_id?)))
-        .collect();
-    let segment_owner = |segment: &SegmentInfo| -> Option<i64> {
-        segment
-            .collection_id
-            .or_else(|| partition_owner.get(&segment.partition_id?).copied())
+    levels: Option<&LevelAttribution>,
+    coll: CollectionMeta,
+) -> CollectionRow {
+    let stats = match levels {
+        Some(levels) => levels.collection_stats(&coll),
+        None => CollectionStats::from_snapshot(fs, dir, &coll),
     };
-
-    colls
-        .into_iter()
-        .map(|coll| {
-            let collection_id = coll.collection_id;
-
-            // Entries attributable to this collection. Without an id nothing
-            // is attributable, and those counts stay NULL.
-            let owned_partitions: Vec<&PartitionInfo> = match (&partitions, collection_id) {
-                (Some(parts), Some(id)) => parts
-                    .iter()
-                    .filter(|partition| partition.collection_id == Some(id))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let owned_segments: Vec<&SegmentInfo> = match (&segments, collection_id) {
-                (Some(segs), Some(id)) => segs
-                    .iter()
-                    .filter(|segment| segment_owner(segment) == Some(id))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            // An entry that resolves to no collection at all could still
-            // belong to this one (missing ids in old backups), so only a
-            // fully-attributed level file proves exact counts or "no deletes
-            // here".
-            let partitions_unattributed = partitions.as_ref().is_some_and(|parts| {
-                parts
-                    .iter()
-                    .any(|partition| partition.collection_id.is_none())
-            });
-            let segments_unattributed = segments
-                .as_ref()
-                .is_some_and(|segs| segs.iter().any(|segment| segment_owner(segment).is_none()));
-            let deletes_unattributed = match collection_id {
-                Some(_) => segments_unattributed,
-                // Without an id nothing proves a segment is not ours.
-                None => segments.is_some(),
-            };
-
-            // Provable absence (snapshot format, no level file) reports zero;
-            // everything else that cannot be attributed reports NULL. A
-            // snapshot bundle that was readable supplies the real counts and
-            // wins over the level-file derivation.
-            let partition_count = coll.bundle_partition_count.or(match (partitions.as_ref(), collection_id) {
-                (_, None) => None,
-                (None, Some(_)) if is_snapshot => Some(0),
-                (None, Some(_)) => None,
-                (Some(_), Some(_)) if partitions_unattributed => None,
-                (Some(_), Some(_)) => Some(owned_partitions.len() as i64),
-            });
-            let segment_count = coll.bundle_segment_count.or(match (segments.as_ref(), collection_id) {
-                (_, None) => None,
-                (None, Some(_)) if is_snapshot => Some(0),
-                (None, Some(_)) => None,
-                (Some(_), Some(_)) if segments_unattributed => None,
-                (Some(_), Some(_)) => Some(owned_segments.len() as i64),
-            });
-
-            let num_rows_inserted = match (&segments, collection_id) {
-                // An incomplete attribution would make the sum a lower bound,
-                // not the truth.
-                (Some(_), Some(_)) if !segments_unattributed => Some(
-                    owned_segments
-                        .iter()
-                        .map(|segment| segment.num_of_rows.unwrap_or(0))
-                        .sum(),
-                ),
-                _ => None,
-            };
-
-            let partition_names = coll
-                .bundle_partition_names
-                .clone()
-                .or(match (&partitions, collection_id) {
-                    (_, None) => None,
-                    (None, Some(_)) if is_snapshot => Some(Vec::new()),
-                    (None, Some(_)) => None,
-                    (Some(_), Some(_)) if partitions_unattributed => None,
-                    (Some(_), Some(_)) => Some(
-                        owned_partitions
-                            .iter()
-                            .filter_map(|partition| partition.partition_name.clone())
-                            .collect(),
-                    ),
-                });
-
-            // L0 segments are pure delta data at collection level, so their
-            // existence alone proves deletes; everything else needs the
-            // segment file attributed. A readable snapshot bundle hides its
-            // delta logs behind per-segment avro manifests (not read here),
-            // so deletes are unknown rather than provably absent.
-            let bundle_read = coll.bundle_segment_count.is_some();
-            let l0_has_data = coll.l0_segments.as_ref().is_some_and(|l0| !l0.is_empty());
-            let has_delete_logs = if l0_has_data {
-                Some(true)
-            } else if segments.is_none() {
-                // Snapshot backups provably have no segment level; a missing
-                // level file in a binlog backup is unread state.
-                if is_snapshot && !bundle_read {
-                    Some(false)
-                } else {
-                    None
+    let backup_timestamp = coll.backup_timestamp.or(backup_meta.backup_timestamp);
+    let fields = coll.schema.map(|schema| {
+        schema
+            .fields
+            .unwrap_or_default()
+            .into_iter()
+            .map(|field| {
+                let dim = field.dim();
+                FieldEntry {
+                    name: field.name,
+                    field_id: field.field_id,
+                    data_type: field.data_type.map(data_type_name),
+                    is_primary_key: field.is_primary_key,
+                    element_type: field.element_type.map(data_type_name),
+                    dim,
+                    auto_id: field.auto_id,
+                    is_dynamic: field.is_dynamic,
                 }
-            } else if deletes_unattributed {
-                None
-            } else {
-                Some(owned_segments.iter().any(|segment| {
-                    segment
-                        .deltalogs
-                        .iter()
-                        .any(|delta| !delta.binlogs.is_empty())
-                }))
-            };
+            })
+            .collect()
+    });
 
-            // The per-entry TSO is authoritative; older writers omit it there
-            // and only stamp the backup level, which covers the whole tree.
-            let backup_timestamp = coll.backup_timestamp.or(backup_meta.backup_timestamp);
-
-            let fields = coll.schema.map(|schema| {
-                schema
-                    .fields
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|field| {
-                        let dim = field
-                            .type_params
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|kv| kv.key.as_deref() == Some("dim"))
-                            .find_map(|kv| kv.value.and_then(|value| value.parse::<i64>().ok()));
-                        FieldEntry {
-                            name: field.name,
-                            field_id: field.field_id,
-                            data_type: field.data_type.map(data_type_name),
-                            is_primary_key: field.is_primary_key,
-                            element_type: field.element_type.map(data_type_name),
-                            dim,
-                            auto_id: field.auto_id,
-                            is_dynamic: field.is_dynamic,
-                        }
-                    })
-                    .collect()
-            });
-
-            let indexes = coll.index_infos.map(|infos| {
-                infos
-                    .into_iter()
-                    .map(|info| IndexEntry {
-                        index_name: info.index_name,
-                        index_type: info.index_type,
-                        field_name: info.field_name,
-                    })
-                    .collect()
-            });
-
-            CollectionRow {
-                db_name: coll.db_name,
-                collection_name: coll.collection_name,
-                collection_id,
-                backup_timestamp,
-                backup_physical_timestamp: coll.backup_physical_timestamp,
-                shards_num: coll.shards_num,
-                consistency_level: coll.consistency_level.map(consistency_level_name),
-                size_bytes: coll.size,
-                partition_count,
-                segment_count,
-                num_rows_inserted,
-                has_delete_logs,
-                has_index: coll.has_index,
-                aliases: coll.aliases,
-                partition_names,
-                indexes,
-                fields,
-            }
-        })
-        .collect()
-}
-
-/// Names for the `DataType` proto enum. Unknown codes (a newer writer on an
-/// older extension) stay visible as their raw decimal value instead of being
-/// nulled away.
-fn data_type_name(code: i64) -> String {
-    match code {
-        0 => "None",
-        1 => "Bool",
-        2 => "Int8",
-        3 => "Int16",
-        4 => "Int32",
-        5 => "Int64",
-        10 => "Float",
-        11 => "Double",
-        20 => "String",
-        21 => "VarChar",
-        22 => "Array",
-        23 => "JSON",
-        24 => "Geometry",
-        25 => "Text",
-        26 => "Timestamptz",
-        100 => "BinaryVector",
-        101 => "FloatVector",
-        102 => "Float16Vector",
-        103 => "BFloat16Vector",
-        104 => "SparseFloatVector",
-        105 => "Int8Vector",
-        106 => "ArrayOfVector",
-        200 => "ArrayOfStruct",
-        201 => "Struct",
-        other => return other.to_string(),
+    CollectionRow {
+        db_name: coll.db_name,
+        collection_name: coll.collection_name,
+        collection_id: coll.collection_id,
+        backup_timestamp,
+        backup_physical_timestamp: coll.backup_physical_timestamp,
+        shards_num: coll.shards_num,
+        consistency_level: coll.consistency_level.map(consistency_level_name),
+        size_bytes: coll.size,
+        stats,
+        has_index: coll.has_index,
+        aliases: coll.aliases,
+        indexes: coll.index_infos,
+        fields,
     }
-    .to_string()
-}
-
-/// Names for the `ConsistencyLevel` proto enum, same unknown-code policy.
-fn consistency_level_name(code: i64) -> String {
-    match code {
-        0 => "Strong",
-        1 => "Session",
-        2 => "Bounded",
-        3 => "Eventually",
-        4 => "Customized",
-        other => return other.to_string(),
-    }
-    .to_string()
-}
-
-#[derive(Deserialize)]
-struct BackupMeta {
-    /// The name recorded by the writer; the single-argument overload uses it
-    /// for the `backup_name` join key.
-    name: Option<String>,
-    format: Option<String>,
-    /// Fallback for collections whose entry omits the per-collection TSO.
-    backup_timestamp: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct CollectionInfo {
-    collection_id: Option<i64>,
-    db_name: Option<String>,
-    collection_name: Option<String>,
-    schema: Option<SchemaInfo>,
-    shards_num: Option<i64>,
-    consistency_level: Option<i64>,
-    /// Bytes this collection's binlogs occupy, summed by the writer.
-    size: Option<i64>,
-    has_index: Option<bool>,
-    index_infos: Option<Vec<IndexInfo>>,
-    backup_timestamp: Option<u64>,
-    /// Seconds since epoch.
-    backup_physical_timestamp: Option<u64>,
-    aliases: Option<Vec<String>>,
-    /// L0 delta segments live at collection level, not under partitions.
-    l0_segments: Option<Vec<serde_json::Value>>,
-    /// Snapshot-format backups: where the exported bundle lives.
-    #[serde(default)]
-    snapshot_backup: Option<crate::snapshot::SnapshotBackupInfo>,
-    /// Filled at bind from the bundle metadata JSON; NULL unless the bundle
-    /// was readable.
-    #[serde(default)]
-    bundle_partition_count: Option<i64>,
-    #[serde(default)]
-    bundle_segment_count: Option<i64>,
-    #[serde(default)]
-    bundle_partition_names: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-struct SchemaInfo {
-    fields: Option<Vec<FieldInfo>>,
-}
-
-#[derive(Deserialize)]
-struct FieldInfo {
-    name: Option<String>,
-    // The JSON mixes camelCase (fieldID, autoID) with snake_case; accept both.
-    #[serde(alias = "fieldID")]
-    field_id: Option<i64>,
-    is_primary_key: Option<bool>,
-    data_type: Option<i64>,
-    element_type: Option<i64>,
-    type_params: Option<Vec<KeyValuePair>>,
-    #[serde(alias = "autoID", alias = "autoId")]
-    auto_id: Option<bool>,
-    is_dynamic: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct KeyValuePair {
-    key: Option<String>,
-    value: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct IndexInfo {
-    index_name: Option<String>,
-    index_type: Option<String>,
-    field_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct PartitionInfo {
-    partition_id: Option<i64>,
-    partition_name: Option<String>,
-    collection_id: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct SegmentInfo {
-    collection_id: Option<i64>,
-    partition_id: Option<i64>,
-    num_of_rows: Option<i64>,
-    #[serde(default)]
-    deltalogs: Vec<DeltaLog>,
-}
-
-#[derive(Deserialize)]
-struct DeltaLog {
-    #[serde(default)]
-    binlogs: Vec<serde_json::Value>,
 }
 
 pub(crate) fn register(extension: &Extension) -> Result<()> {
@@ -778,7 +319,7 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                     .description(
                         "List the collections stored inside one Milvus backup, addressed by \
                          backup root path and backup name. One row per collection; reads only \
-                         the meta JSON files, never binlog data.",
+                         metadata JSON files, never binlogs or manifests.",
                     )
                     .add_example(
                         "list collections of a backup",
@@ -786,11 +327,10 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                          'backup_20260101')",
                     ),
             ),
-        CollectionsFunction,
+        CollectionsFunction { at_path: false },
     )
     .register(extension)?;
 
-    // Overload: address the backup directory directly, without naming a root.
     TableFunctionBuilder::new(
         "milvus_backup_collections",
         SignatureBuilder::new()
@@ -801,7 +341,7 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                     .description(
                         "List the collections stored inside the Milvus backup directory given \
                          by path (the directory containing meta/backup_meta.json). One row per \
-                         collection; reads only the meta JSON files, never binlog data.",
+                         collection; reads only metadata JSON files, never binlogs or manifests.",
                     )
                     .add_example(
                         "list collections of a backup directory",
@@ -809,7 +349,7 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                          milvus_backup_collections('/mnt/milvus-backup/backup_20260101')",
                     ),
             ),
-        CollectionsAtPathFunction,
+        CollectionsFunction { at_path: true },
     )
     .register(extension)?;
 

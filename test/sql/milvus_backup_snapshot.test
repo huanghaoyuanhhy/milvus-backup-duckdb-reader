@@ -15,10 +15,10 @@ require milvus_backup
 # ("backup/"), which the bundle/exports/ anchor relocates away, so the
 # fixture can live at any root.
 
-query T
-SELECT format FROM milvus_backups('test/snap')
+query TIIII
+SELECT format, partition_count, segment_count, (num_rows_inserted IS NULL)::INT, (has_delete_logs IS NULL)::INT FROM milvus_backups('test/snap')
 ----
-snapshot
+snapshot	2	3	1	1
 
 query ITT
 SELECT partition_count, partition_names, has_delete_logs::INT FROM milvus_backup_collections('test/snap', 'snap30')
