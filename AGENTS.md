@@ -22,7 +22,7 @@ Format:
 - `refactor` — code change that neither fixes a bug nor adds a feature
 - `perf` — performance improvement
 - `test` — adding or correcting tests
-- `build` — build system or dependency changes (`Cargo.toml`, Makefile, `rust-toolchain.toml`)
+- `build` — build system or dependency changes (`Cargo.toml`, `Makefile`)
 - `ci` — CI/CD configuration changes
 - `chore` — maintenance tasks that do not touch source or test files
 
@@ -33,5 +33,5 @@ Format:
 3. The body explains **why**, not what — the diff already shows what changed. Include context such as the motivation, the quirk in the Milvus backup format being handled, or trade-offs considered.
 4. Wrap body lines at 72 characters.
 5. Breaking changes must note `BREAKING CHANGE:` in the footer or use `!` after the type (`feat!:`).
-6. One logical change per commit; do not mix unrelated fixes.
+6. Keep one commit per PR; squash multi-part or follow-up edits into that single commit unless asked to split.
 7. Reference issues in the footer (`Refs #12`, `Fixes #34`) when applicable.
