@@ -34,10 +34,10 @@ One row per backup found under `root_path` (a directory containing one or more b
 | `databases` | `VARCHAR[]` | Databases covered, from `database_backups` when present |
 | `collection_names` | `VARCHAR[]` | Qualified `db.collection` names |
 | `collection_count` | `BIGINT` | Number of collections recorded in the backup |
-| `partition_count` | `BIGINT` | Snapshot backups: `0` (no partition level) |
-| `segment_count` | `BIGINT` | Snapshot backups: `0` (no segment level in meta) |
-| `num_rows_inserted` | `BIGINT` | `NULL` when the meta does not record it (snapshots) |
-| `has_delete_logs` | `BOOLEAN` | `NULL` when undeterminable; stub delta-log entries do not count |
+| `partition_count` | `BIGINT` | Total partitions from `partition_meta.json` or snapshot bundle metadata (`NULL` when unreadable) |
+| `segment_count` | `BIGINT` | Total segments from `segment_meta.json` or snapshot bundle metadata (`NULL` when unreadable) |
+| `num_rows_inserted` | `BIGINT` | `NULL` when the metadata JSON does not record it (non-empty snapshots) |
+| `has_delete_logs` | `BOOLEAN` | `NULL` when undeterminable without reading manifests; stub delta-log entries do not count |
 | `has_rbac` | `BOOLEAN` | `NULL` when the backup carries no `rbac_meta` |
 
 ---

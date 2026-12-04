@@ -1,17 +1,12 @@
 //! `milvus_backups(root_path)` — one row per backup under a backup root.
 //!
-//! Backup layout: `{root}/{name}/meta/{backup,collection,partition,segment}_meta.json`,
-//! each level file wrapping its entries as `{"infos": [...]}`. `backup_meta.json`
-//! carries no collections (the writer strips the tree into the level files), and
-//! snapshot-format backups (`format: "snapshot"`) stop after
-//! `collection_meta.json` — partition/segment files do not exist for them.
-//! All reads go through DuckDB's FileSystem, so `s3://` roots work wherever
-//! httpfs is loaded; only meta JSON is ever read, never binlogs.
+//! Reads only metadata JSON (`meta/*.json` plus per-collection bundle metadata
+//! JSON for snapshot backups), never binlogs or Avro manifests. All reads go
+//! through DuckDB's `FileSystem`, so `s3://` roots work wherever `httpfs` is
+//! loaded.
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-use serde::Deserialize;
 
 use duckdb_neo::{
     DuckDBType, Result,
@@ -29,13 +24,13 @@ use duckdb_neo::{
 };
 
 use crate::meta::{
-    constant_string, normalize_root, parse_json, read_full_meta_l0, read_infos, read_required,
+    BackupStats, CollectionMeta, LevelAttribution, constant_string, normalize_root,
+    read_backup_meta, read_collections,
 };
 
 pub(crate) struct BackupsFunction;
 
 pub(crate) struct BindData {
-    /// Backup directories, sorted for deterministic output across runs.
     backup_dirs: Vec<String>,
 }
 
@@ -43,16 +38,12 @@ pub(crate) struct GlobalState {
     next_backup: AtomicUsize,
 }
 
-// One backup = one row, so a claim is just an index; state lives long enough
-// in the atomics and no per-thread cursor is needed.
-type LocalState = ();
-
 const META_SUFFIX: &str = "/meta/backup_meta.json";
 
 impl TableFunctionCallbacks for BackupsFunction {
     type BindData = BindData;
     type GlobalState = GlobalState;
-    type LocalState = LocalState;
+    type LocalState = ();
 
     fn bind(
         &self,
@@ -63,21 +54,16 @@ impl TableFunctionCallbacks for BackupsFunction {
         let root = normalize_root(constant_string(&arguments, 0, "root_path")?);
 
         let fs = FileSystem::new(context)?;
-        // The v2 C API offers no directory listing, only glob — this is the
-        // narrowest possible pattern. Listing stays proportional to the backup
-        // count, not the total file count, because httpfs lists dense S3 trees
-        // hierarchically (delimiter per level, descending only matching dirs).
+        // DuckDB's v2 C API exposes glob rather than directory listing; httpfs
+        // evaluates this pattern hierarchically by delimiter per level.
         let mut backup_dirs: Vec<String> = fs
             .glob(&format!("{root}/*{META_SUFFIX}"))?
             .into_iter()
-            // The glob pattern guarantees the suffix; strip defensively anyway.
             .filter_map(|meta_path| meta_path.strip_suffix(META_SUFFIX).map(str::to_string))
             .collect();
         backup_dirs.sort();
 
         bind_handle.set_cardinality(backup_dirs.len(), true)?;
-        // Threads claim backups from a shared counter, so arrival order varies;
-        // users who need a stable order write ORDER BY.
         bind_handle.set_order(OrderPreservation::None)?;
 
         bind_handle.add_result_column("path", &String::logical_type(context)?)?;
@@ -131,17 +117,17 @@ impl TableFunctionCallbacks for BackupsFunction {
         output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
-        let global_state = global_state
+        let index = global_state
             .expect("global state is always created by init_global_state")
             .next_backup
             .fetch_add(1, Ordering::SeqCst);
 
-        if global_state >= bind_data.backup_dirs.len() {
+        if index >= bind_data.backup_dirs.len() {
             output.get_vector_at_mut::<String>(0)?.set_size(0)?;
             return Ok(());
         }
 
-        let dir = bind_data.backup_dirs[global_state].as_str();
+        let dir = bind_data.backup_dirs[index].as_str();
         let fs = FileSystem::new(context)?;
         let row = BackupRow::read(&fs, dir)?;
 
@@ -153,25 +139,6 @@ impl TableFunctionCallbacks for BackupsFunction {
             }};
         }
 
-        let write_string_list =
-            |output: &mut DataChunk<'_>, index: usize, values: Option<&Vec<String>>| -> Result<()> {
-                let mut vector = output.get_vector_at_mut::<List<String>>(index)?;
-                vector.set_size(1)?;
-                match values {
-                    Some(names) => {
-                        vector.set_child_size(names.len())?;
-                        vector
-                            .list_writer()?
-                            .set_elements(0, names.iter().map(|name| Some(name.as_str())))?;
-                    }
-                    None => {
-                        vector.set_child_size(0)?;
-                        vector.list_writer()?.set_null(0)?;
-                    }
-                }
-                Ok(())
-            };
-
         write_column!(0, String, Some(dir));
         write_column!(1, String, row.name.as_deref());
         write_column!(2, String, row.id.as_deref());
@@ -180,21 +147,41 @@ impl TableFunctionCallbacks for BackupsFunction {
         write_column!(5, TimestampTzValue, row.created_at.as_ref());
         write_column!(6, u64, row.backup_timestamp.as_ref());
         write_column!(7, i64, row.size_bytes.as_ref());
-        write_string_list(output, 8, row.databases.as_ref())?;
-        write_string_list(output, 9, row.collection_names.as_ref())?;
+        write_string_list(output, 8, row.databases.as_deref())?;
+        write_string_list(output, 9, row.collection_names.as_deref())?;
         write_column!(10, i64, row.collection_count.as_ref());
-        write_column!(11, i64, row.partition_count.as_ref());
-        write_column!(12, i64, row.segment_count.as_ref());
-        write_column!(13, i64, row.num_rows_inserted.as_ref());
-        write_column!(14, bool, row.has_delete_logs.as_ref());
+        write_column!(11, i64, row.stats.partition_count.as_ref());
+        write_column!(12, i64, row.stats.segment_count.as_ref());
+        write_column!(13, i64, row.stats.num_rows_inserted.as_ref());
+        write_column!(14, bool, row.stats.has_delete_logs.as_ref());
         write_column!(15, bool, row.has_rbac.as_ref());
 
         Ok(())
     }
 }
 
-/// One materialized `milvus_backups` row; `None` means the source field is
-/// absent, not zero — old backups lack most of these fields legitimately.
+fn write_string_list(
+    output: &mut DataChunk<'_>,
+    index: usize,
+    values: Option<&[String]>,
+) -> Result<()> {
+    let mut vector = output.get_vector_at_mut::<List<String>>(index)?;
+    vector.set_size(1)?;
+    match values {
+        Some(names) => {
+            vector.set_child_size(names.len())?;
+            vector
+                .list_writer()?
+                .set_elements(0, names.iter().map(|name| Some(name.as_str())))?;
+        }
+        None => {
+            vector.set_child_size(0)?;
+            vector.list_writer()?.set_null(0)?;
+        }
+    }
+    Ok(())
+}
+
 struct BackupRow {
     name: Option<String>,
     id: Option<String>,
@@ -206,32 +193,21 @@ struct BackupRow {
     databases: Option<Vec<String>>,
     collection_names: Option<Vec<String>>,
     collection_count: Option<i64>,
-    partition_count: Option<i64>,
-    segment_count: Option<i64>,
-    num_rows_inserted: Option<i64>,
-    has_delete_logs: Option<bool>,
+    stats: BackupStats,
     has_rbac: Option<bool>,
 }
 
 impl BackupRow {
     fn read(fs: &FileSystem, dir: &str) -> Result<BackupRow> {
-        let meta_path = format!("{dir}/meta/backup_meta.json");
-        let meta: BackupMeta = parse_json(&read_required(fs, &meta_path)?, &meta_path)?;
+        let meta = read_backup_meta(fs, dir, None)?;
+        let is_snapshot = meta.is_snapshot();
+        let format = meta.format_name().to_string();
+        let has_rbac = meta.has_rbac();
 
-        let colls: Option<Vec<CollectionBackup>> = read_infos(fs, dir, "collection_meta")?;
-        let partitions: Option<Vec<serde_json::Value>> = read_infos(fs, dir, "partition_meta")?;
-        let segments: Option<Vec<SegmentBackup>> = read_infos(fs, dir, "segment_meta")?;
+        let colls = read_collections(fs, dir, is_snapshot)?;
 
-        // The proto documents empty/absent format as the binlog format; the
-        // snapshot writer always sets the field.
-        let is_snapshot = meta.format.as_deref() == Some("snapshot");
-        let format = match meta.format.as_deref() {
-            Some(f) if !f.is_empty() => f.to_string(),
-            _ => "binlog".to_string(),
-        };
-
-        // start_time is ms (older writer); snapshot-era backups only carry the
-        // per-collection physical timestamp in seconds.
+        // `start_time` is ms (older writer); newer writers stamp per-collection
+        // `backup_physical_timestamp` in seconds.
         let created_at = meta
             .start_time
             .and_then(|ms| ms.checked_mul(1_000))
@@ -255,15 +231,9 @@ impl BackupRow {
                 .max()
         });
 
-        // database_backups is absent in older backups; fall back to the distinct
-        // collection-level db_name values, which those backups do carry.
         let databases = meta
             .database_backups
-            .map(|dbs| {
-                dbs.iter()
-                    .filter_map(|db| db.db_name.clone())
-                    .collect::<Vec<_>>()
-            })
+            .map(|dbs| dbs.into_iter().filter_map(|db| db.db_name).collect())
             .or_else(|| {
                 colls.as_ref().map(|colls| {
                     let mut names = Vec::new();
@@ -276,73 +246,19 @@ impl BackupRow {
                 })
             });
 
-        // Names are qualified `db.collection` so same-named collections in
-        // different databases stay distinguishable; db_name is absent in old
-        // backups, where the bare collection name is all that exists.
         let collection_names = colls.as_ref().map(|colls| {
             colls
                 .iter()
-                .filter_map(|coll| match (&coll.db_name, &coll.collection_name) {
-                    (Some(db), Some(name)) if !db.is_empty() => Some(format!("{db}.{name}")),
-                    (_, Some(name)) => Some(name.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+                .filter_map(CollectionMeta::qualified_name)
+                .collect()
         });
-
         let collection_count = colls.as_ref().map(|colls| colls.len() as i64);
 
-        // Snapshot backups provably have no partition/segment level; a missing
-        // level file in a binlog backup is unread state, reported as NULL.
-        let partition_count = partitions
-            .as_ref()
-            .map(|parts| parts.len() as i64)
-            .or_else(|| is_snapshot.then_some(0));
-
-        let segment_count = segments
-            .as_ref()
-            .map(|segs| segs.len() as i64)
-            .or_else(|| is_snapshot.then_some(0));
-
-        // Rows written into segments, not the final row count: deletes live in
-        // delta logs (and l0 segments) and are not subtracted here.
-        let num_rows_inserted = segments.as_ref().map(|segs| {
-            segs.iter()
-                .map(|segment| segment.num_of_rows.unwrap_or(0))
-                .sum::<i64>()
-        });
-
-        // Empty segments still carry `"deltalogs": [{}]` stubs, so deletes are
-        // detected by non-empty `binlogs` inside the stubs; l0 segments are pure
-        // delta data and count by their existence.
-        let has_delete_logs = match segments.as_ref() {
-            Some(segments) => {
-                let has_l0 = colls.as_ref().is_some_and(|colls| {
-                    colls
-                        .iter()
-                        .any(|coll| coll.l0_segments.as_ref().is_some_and(|l0| !l0.is_empty()))
-                }) || !read_full_meta_l0(fs, dir)?.is_empty();
-                Some(
-                    has_l0
-                        || segments.iter().any(|segment| {
-                            segment
-                                .deltalogs
-                                .iter()
-                                .any(|delta| !delta.binlogs.is_empty())
-                        }),
-                )
-            }
-            None if is_snapshot => Some(false),
-            None => None,
+        let stats = if is_snapshot {
+            BackupStats::from_snapshot(fs, dir, colls.as_deref())
+        } else {
+            LevelAttribution::load(fs, dir)?.backup_stats(colls.as_deref())
         };
-
-        // Absent rbac_meta (older backups) is unknown, not false.
-        let has_rbac = meta.rbac_meta.map(|rbac| {
-            !(rbac.users.is_empty()
-                && rbac.roles.is_empty()
-                && rbac.grants.is_empty()
-                && rbac.privilege_groups.is_empty())
-        });
 
         Ok(BackupRow {
             name: meta.name,
@@ -355,69 +271,10 @@ impl BackupRow {
             databases,
             collection_names,
             collection_count,
-            partition_count,
-            segment_count,
-            num_rows_inserted,
-            has_delete_logs,
+            stats,
             has_rbac,
         })
     }
-}
-
-#[derive(Deserialize)]
-struct BackupMeta {
-    id: Option<String>,
-    name: Option<String>,
-    format: Option<String>,
-    backup_timestamp: Option<u64>,
-    size: Option<i64>,
-    milvus_version: Option<String>,
-    /// Milliseconds since epoch; deprecated in the proto but written by older tools.
-    start_time: Option<i64>,
-    rbac_meta: Option<RbacMeta>,
-    database_backups: Option<Vec<DatabaseBackup>>,
-}
-
-#[derive(Deserialize)]
-struct DatabaseBackup {
-    db_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RbacMeta {
-    #[serde(default)]
-    users: Vec<serde_json::Value>,
-    #[serde(default)]
-    roles: Vec<serde_json::Value>,
-    #[serde(default)]
-    grants: Vec<serde_json::Value>,
-    #[serde(default)]
-    privilege_groups: Vec<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
-struct CollectionBackup {
-    collection_name: Option<String>,
-    db_name: Option<String>,
-    /// Hybrid logical TSO.
-    backup_timestamp: Option<u64>,
-    /// Seconds since epoch.
-    backup_physical_timestamp: Option<u64>,
-    /// L0 delta segments live at collection level, not under partitions.
-    l0_segments: Option<Vec<serde_json::Value>>,
-}
-
-#[derive(Deserialize)]
-struct SegmentBackup {
-    num_of_rows: Option<i64>,
-    #[serde(default)]
-    deltalogs: Vec<DeltaLog>,
-}
-
-#[derive(Deserialize)]
-struct DeltaLog {
-    #[serde(default)]
-    binlogs: Vec<serde_json::Value>,
 }
 
 pub(crate) fn register(extension: &Extension) -> Result<()> {
@@ -431,7 +288,7 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                     .description(
                         "List the Milvus backups stored under a backup root path (local \
                          directory or object storage such as s3:// via httpfs). One row per \
-                         backup; reads only the meta JSON files, never binlog data.",
+                         backup; reads only metadata JSON files, never binlogs or manifests.",
                     )
                     .add_example(
                         "list backups",

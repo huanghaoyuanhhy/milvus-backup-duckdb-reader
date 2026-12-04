@@ -103,7 +103,7 @@ FROM milvus_backups('/mnt/backups');
 │     varchar     │    varchar     │ varchar  │ varchar[]  │         varchar[]         │       int64       │     boolean     │ boolean  │
 ├─────────────────┼────────────────┼──────────┼────────────┼───────────────────────────┼───────────────────┼─────────────────┼──────────┤
 │ backup_20261027 │ v3.0.0         │ binlog   │ [db1, db2] │ [db1.messages, db1.users] │                 7 │ true            │ true     │
-│ backup_20261101 │ v3.0.0         │ snapshot │ [db9]      │ [db9.docs]                │              NULL │ false           │ NULL     │
+│ backup_20261101 │ v3.0.0         │ snapshot │ [db9]      │ [db9.docs]                │              NULL │ NULL            │ NULL     │
 └─────────────────┴────────────────┴──────────┴────────────┴───────────────────────────┴───────────────────┴─────────────────┴──────────┘
 ```
 

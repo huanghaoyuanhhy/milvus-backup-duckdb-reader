@@ -18,8 +18,6 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use serde::Deserialize;
-
 use duckdb_neo::{
     AsDuckDB, DuckDBType, Error, Parameters, Result, ToValue,
     bind_arguments::BindArguments,
@@ -42,8 +40,8 @@ use duckdb_neo::{
 
 use crate::binlog::{self, BinlogKind};
 use crate::meta::{
-    backup_dir, constant_string, normalize_root, parse_json, read_full_meta_l0, read_infos,
-    read_required,
+    LevelAttribution, SegmentMeta, backup_dir, constant_string, normalize_root, read_backup_meta,
+    read_required_collections, resolve_collection,
 };
 use crate::parquet::{self, ChunkReader, ColumnData, FileView, Values};
 use crate::paths::backup_log_paths;
@@ -407,22 +405,14 @@ fn bind_impl(
     bind_handle: BindFunctionHandle<'_>,
 ) -> Result<BindData> {
     let fs = FileSystem::new(context)?;
+    let backup_meta = read_backup_meta(
+        &fs,
+        dir,
+        Some("milvus_backup_scan(root_path, backup_name, collection)"),
+    )?;
+    let is_snapshot = backup_meta.is_snapshot();
 
-    let backup_meta_path = format!("{dir}/meta/backup_meta.json");
-    if !fs.exists(&backup_meta_path)? {
-        return Err(Error::invalid_input(format!(
-            "backup not found: {dir}; expected a backup directory containing \
-             meta/backup_meta.json, or use milvus_backup_scan(root_path, backup_name, \
-             collection)"
-        )));
-    }
-    let backup_meta: BackupMeta =
-        parse_json(&read_required(&fs, &backup_meta_path)?, &backup_meta_path)?;
-    let is_snapshot = backup_meta.format.as_deref() == Some("snapshot");
-
-    let colls: Vec<CollectionEntry> = read_infos(&fs, dir, "collection_meta")?.ok_or_else(|| {
-        Error::invalid_input(format!("file not found: {dir}/meta/collection_meta.json"))
-    })?;
+    let colls = read_required_collections(&fs, dir, is_snapshot)?;
     let target = resolve_collection(&colls, collection_arg)?;
     let collection_id = target.collection_id.ok_or_else(|| {
         Error::invalid_input(format!(
@@ -431,7 +421,8 @@ fn bind_impl(
         ))
     })?;
 
-    let fields = schema::parse_fields(target.schema.clone().and_then(|schema| schema.fields))?;
+    let fields =
+        schema::parse_fields(target.schema.as_ref().and_then(|schema| schema.fields.as_deref()))?;
     if fields.is_empty() {
         return Err(Error::invalid_input(format!(
             "collection {collection_arg} has an empty schema"
@@ -441,20 +432,6 @@ fn bind_impl(
         .iter()
         .find(|field| field.is_primary_key)
         .map(|field| field.field_id);
-
-    // L0 (delete-only) segments: level-file entries, falling back to
-    // full_meta.json where newer writers record them exclusively. Snapshot
-    // backups carry neither file (their L0 segments live in the bundle
-    // manifests), so this resolves empty for them.
-    let full_meta_l0: Vec<SegmentEntry> = if target.l0_segments.is_none() {
-        resolve_full_meta_l0(&fs, dir, collection_id)?
-    } else {
-        Vec::new()
-    };
-    let collection_l0: &[SegmentEntry] = match &target.l0_segments {
-        Some(l0) => l0,
-        None => &full_meta_l0,
-    };
 
     let mut columns: Vec<OutputColumn> = Vec::new();
     if include_system {
@@ -477,9 +454,6 @@ fn bind_impl(
         });
     }
 
-    // Task and tombstone-source derivation differs by backup format: snapshot
-    // backups walk the exported bundle (avro segment manifests, milvus-storage
-    // manifests for storage-v3 segments), binlog backups the level meta files.
     let (tasks, delta_sources, estimated_rows) = if is_snapshot {
         let snapshot_backup = target.snapshot_backup.as_ref().ok_or_else(|| {
             Error::invalid_input(format!(
@@ -489,52 +463,14 @@ fn bind_impl(
         })?;
         let bundle = crate::snapshot::load_bundle(&fs, dir, snapshot_backup)?;
         let plan = crate::snapshot::build_plan(&fs, dir, &bundle)?;
-        if apply_deletes && pk_field_id.is_none() && !plan.delta_sources.is_empty() {
-            return Err(Error::invalid_input(format!(
-                "collection {collection_arg} has delete logs but its schema has no primary \
-                 key field; pass apply_deletes = false to read raw rows"
-            )));
-        }
         (plan.tasks, plan.delta_sources, plan.estimated_rows)
     } else {
-        if apply_deletes
-            && pk_field_id.is_none()
-            && collection_l0.iter().any(|l0| !delta_paths(l0).is_empty())
-        {
-            return Err(Error::invalid_input(format!(
-                "collection {collection_arg} has delete logs but its schema has no primary \
-                 key field; pass apply_deletes = false to read raw rows"
-            )));
-        }
-
-        // Segment attribution mirrors milvus_backup_collections: by collection
-        // id, falling back to the owning partition's id.
-        let partitions: Vec<PartitionEntry> =
-            read_infos(&fs, dir, "partition_meta")?.unwrap_or_default();
-        let segments: Vec<SegmentEntry> = read_infos(&fs, dir, "segment_meta")?.unwrap_or_default();
-        let partition_owner: HashMap<i64, i64> = partitions
-            .iter()
-            .filter_map(|partition| Some((partition.partition_id?, partition.collection_id?)))
-            .collect();
-
+        let levels = LevelAttribution::load(&fs, dir)?;
         let mut tasks = Vec::new();
         let mut delta_sources: Vec<Vec<String>> = Vec::new();
         let mut estimated_rows = 0u64;
-        for segment in &segments {
-            let owner = segment
-                .collection_id
-                .or_else(|| partition_owner.get(&segment.partition_id?).copied());
-            if owner != Some(collection_id) {
-                continue;
-            }
-            // Delete-only segments (L0 flagged or legacy delta-only entries
-            // without an is_l0 key) carry no insert logs; they are tombstone
-            // sources, not data tasks.
-            let has_insert_logs = segment
-                .binlogs
-                .iter()
-                .any(|field| field.binlogs.iter().any(|entry| entry.log_path.is_some()));
-            if segment.is_l0.unwrap_or(false) || !has_insert_logs {
+        for segment in levels.owned_segments(collection_id) {
+            if segment.is_l0.unwrap_or(false) || !segment.has_insert_logs() {
                 collect_delta_candidates(segment, &mut delta_sources);
                 continue;
             }
@@ -557,12 +493,19 @@ fn bind_impl(
                 files,
             });
         }
-        for l0 in collection_l0 {
+        for l0 in target.l0_segments.as_deref().unwrap_or_default() {
             collect_delta_candidates(l0, &mut delta_sources);
         }
         tasks.sort_by_key(|task| task.segment_id);
         (tasks, delta_sources, estimated_rows)
     };
+
+    if apply_deletes && pk_field_id.is_none() && !delta_sources.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "collection {collection_arg} has delete logs but its schema has no primary \
+             key field; pass apply_deletes = false to read raw rows"
+        )));
+    }
 
     bind_handle.set_cardinality(estimated_rows as usize, true)?;
     bind_handle.set_order(OrderPreservation::None)?;
@@ -582,100 +525,15 @@ fn bind_impl(
     })
 }
 
-fn resolve_collection<'a>(
-    colls: &'a [CollectionEntry],
-    collection_arg: &str,
-) -> Result<&'a CollectionEntry> {
-    let matches: Vec<&CollectionEntry> = colls
-        .iter()
-        .filter(|entry| collection_matches(entry, collection_arg))
-        .collect();
-    match matches.len() {
-        0 => {
-            let available = colls
-                .iter()
-                .filter_map(qualified_name)
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(Error::invalid_input(format!(
-                "collection {collection_arg:?} not found in backup (available: {available})"
-            )))
-        }
-        1 => Ok(matches[0]),
-        _ => {
-            let names = matches
-                .iter()
-                .filter_map(|entry| qualified_name(entry))
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(Error::invalid_input(format!(
-                "collection name {collection_arg:?} is ambiguous across databases; qualify \
-                 it as db.collection (matches: {names})"
-            )))
-        }
-    }
-}
-
-fn collection_matches(entry: &CollectionEntry, arg: &str) -> bool {
-    if entry.collection_name.as_deref() == Some(arg) {
-        return true;
-    }
-    match (&entry.db_name, &entry.collection_name) {
-        (Some(db), Some(name)) if !db.is_empty() => format!("{db}.{name}") == arg,
-        _ => false,
-    }
-}
-
-fn qualified_name(entry: &CollectionEntry) -> Option<String> {
-    let name = entry.collection_name.as_ref()?;
-    match entry.db_name.as_deref() {
-        Some(db) if !db.is_empty() => Some(format!("{db}.{name}")),
-        _ => Some(name.clone()),
-    }
-}
-
-/// L0 segments of one collection from `full_meta.json`, parsed into
-/// [`SegmentEntry`]. Empty when the file is absent or records none.
-fn resolve_full_meta_l0(
-    fs: &FileSystem<'_>,
-    dir: &str,
-    collection_id: i64,
-) -> Result<Vec<SegmentEntry>> {
-    let Some(values) = read_full_meta_l0(fs, dir)?.remove(&collection_id) else {
-        return Ok(Vec::new());
-    };
-    values
-        .iter()
-        .map(|value| {
-            serde_json::from_value(value.clone()).map_err(|error| {
-                Error::invalid_input(format!(
-                    "failed to parse an L0 segment of collection {collection_id} in \
-                     full_meta.json: {error}"
-                ))
-            })
-        })
-        .collect()
-}
-
-fn delta_paths(segment: &SegmentEntry) -> Vec<&String> {
-    segment
-        .deltalogs
-        .iter()
-        .flat_map(|delta| delta.binlogs.iter())
-        .filter_map(|binlog| binlog.log_path.as_ref())
-        .collect()
-}
-
-fn collect_delta_candidates(segment: &SegmentEntry, out: &mut Vec<Vec<String>>) {
+fn collect_delta_candidates(segment: &SegmentMeta, out: &mut Vec<Vec<String>>) {
     for field_log in &segment.deltalogs {
         for binlog_entry in &field_log.binlogs {
             let Some(log_path) = &binlog_entry.log_path else { continue };
             if let Ok(candidates) =
                 backup_log_paths(log_path, segment.group_id, segment.partition_id)
+                && !out.iter().any(|existing| existing.first() == candidates.first())
             {
-                if !out.iter().any(|existing| existing.first() == candidates.first()) {
-                    out.push(candidates);
-                }
+                out.push(candidates);
             }
         }
     }
@@ -1905,67 +1763,6 @@ fn logical_type_for(link: &Context, target: &TargetKind) -> Result<LogicalType> 
             link.logical_type_create("LIST", Parameters::positional(&[&child_value]))?
         }
     })
-}
-
-// --- meta JSON shapes -------------------------------------------------------
-
-#[derive(Deserialize)]
-struct BackupMeta {
-    #[allow(dead_code)]
-    name: Option<String>,
-    format: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CollectionEntry {
-    collection_id: Option<i64>,
-    db_name: Option<String>,
-    collection_name: Option<String>,
-    schema: Option<SchemaEntry>,
-    /// Collection-level L0 segments (pure delta data).
-    l0_segments: Option<Vec<SegmentEntry>>,
-    /// Snapshot-format backups only: where the exported bundle lives.
-    snapshot_backup: Option<crate::snapshot::SnapshotBackupInfo>,
-}
-
-#[derive(Deserialize, Clone)]
-struct SchemaEntry {
-    fields: Option<Vec<schema::RawField>>,
-}
-
-#[derive(Deserialize)]
-struct PartitionEntry {
-    partition_id: Option<i64>,
-    collection_id: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct SegmentEntry {
-    segment_id: Option<i64>,
-    collection_id: Option<i64>,
-    partition_id: Option<i64>,
-    num_of_rows: Option<i64>,
-    /// Insert logs, grouped per field.
-    #[serde(default)]
-    binlogs: Vec<FieldBinlog>,
-    /// Delete logs; non-empty stubs `[{ }]` are tolerated.
-    #[serde(default)]
-    deltalogs: Vec<FieldBinlog>,
-    is_l0: Option<bool>,
-    group_id: Option<i64>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct FieldBinlog {
-    #[serde(alias = "fieldID", alias = "field_id")]
-    pub(crate) field_id: Option<i64>,
-    #[serde(default)]
-    pub(crate) binlogs: Vec<BinlogRef>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct BinlogRef {
-    pub(crate) log_path: Option<String>,
 }
 
 // --- helpers ----------------------------------------------------------------

@@ -87,13 +87,13 @@ FROM milvus_backup_collections('test/fixtures/backups', 'alpha');
 ----
 orders	1	1	1	455275622782205954	1699999999
 
-# gamma: snapshot backups provably have no partition/segment level (zero,
-# empty name list), but the row count is genuinely unknown.
-query IIIIII
-SELECT partition_count, segment_count, (num_rows_inserted IS NULL)::INT, has_delete_logs::INT, (partition_names IS NULL)::INT, len(partition_names)
+# gamma: snapshot backup whose bundle metadata JSON is absent on disk, so
+# partition/segment/row/delete metadata stay unknown (NULL).
+query IIIII
+SELECT (partition_count IS NULL)::INT, (segment_count IS NULL)::INT, (num_rows_inserted IS NULL)::INT, (has_delete_logs IS NULL)::INT, (partition_names IS NULL)::INT
 FROM milvus_backup_collections('test/fixtures/backups', 'gamma');
 ----
-0	0	1	0	0	0
+1	1	1	1	1
 
 # clean: full linkage with no delete records, so "no deletes" is provable.
 query IIIIT
