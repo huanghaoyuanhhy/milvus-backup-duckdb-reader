@@ -1,4 +1,4 @@
-.PHONY: clean clean_all
+.PHONY: clean clean_all test test_unit test_debug test_release
 
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
@@ -34,9 +34,12 @@ configure: venv platform extension_version
 debug: build_extension_library_debug build_extension_with_metadata_debug
 release: build_extension_library_release build_extension_with_metadata_release
 
+test_unit:
+	cargo test -p milvus_backup_core
+
 test: test_debug
-test_debug: test_extension_debug
-test_release: test_extension_release
+test_debug: test_unit test_extension_debug
+test_release: $(if $(filter 1,$(SKIP_TESTS)),,test_unit) test_extension_release
 
 clean: clean_build clean_rust
 clean_all: clean_configure clean

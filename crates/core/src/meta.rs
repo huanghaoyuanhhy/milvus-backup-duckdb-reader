@@ -243,7 +243,9 @@ pub(crate) fn read_optional(fs: &FileSystem, path: &str) -> Result<Option<Vec<u8
         return Ok(None);
     }
     let file = FileBuilder::new(fs, path)?.read().open()?;
-    let size = file.size()? as usize;
+    let size = usize::try_from(file.size()?).map_err(|_| {
+        Error::invalid_input(format!("file {path} exceeds platform addressable size"))
+    })?;
     Ok(Some(file.read_at(0, size)?))
 }
 

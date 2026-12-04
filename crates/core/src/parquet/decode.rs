@@ -31,7 +31,7 @@ pub(crate) enum Values {
     Int64(Vec<i64>),
     Float(Vec<f32>),
     Double(Vec<f64>),
-    Bytes { data: Vec<u8>, offsets: Vec<u32> },
+    Bytes { data: Vec<u8>, offsets: Vec<usize> },
 }
 
 impl Values {
@@ -69,19 +69,18 @@ impl Values {
             Values::Bytes { data, offsets } => {
                 let mut out_data = Vec::with_capacity(data.len());
                 let mut out_offsets = Vec::with_capacity(indices.len() + 1);
-                out_offsets.push(0u32);
+                out_offsets.push(0usize);
                 for &index in indices {
-                    let index = index as usize;
+                    let index = usize::try_from(index)
+                        .map_err(|_| Error::invalid_input("dictionary index out of range"))?;
                     let start = *offsets
                         .get(index)
-                        .ok_or_else(|| Error::invalid_input("dictionary index out of range"))?
-                        as usize;
+                        .ok_or_else(|| Error::invalid_input("dictionary index out of range"))?;
                     let end = *offsets
                         .get(index + 1)
-                        .ok_or_else(|| Error::invalid_input("dictionary index out of range"))?
-                        as usize;
+                        .ok_or_else(|| Error::invalid_input("dictionary index out of range"))?;
                     out_data.extend_from_slice(&data[start..end]);
-                    out_offsets.push(out_data.len() as u32);
+                    out_offsets.push(out_data.len());
                 }
                 Ok(Values::Bytes {
                     data: out_data,
@@ -299,7 +298,7 @@ fn read_header_at(view: &super::FileView, offset: u64) -> Result<(PageHeader, us
             view.size()
         )));
     }
-    let remaining = (view.size() - offset) as usize;
+    let remaining = usize::try_from(view.size() - offset).unwrap_or(usize::MAX);
     let mut window = 128usize.min(remaining);
     loop {
         let bytes = view.read_vec(offset, window)?;
@@ -531,19 +530,23 @@ pub(crate) fn decode_plain_values(
         ),
         PhysicalType::ByteArray => {
             let mut offsets = Vec::with_capacity(count + 1);
-            offsets.push(0u32);
+            offsets.push(0usize);
             let mut out = Vec::with_capacity(data.len());
             for _ in 0..count {
                 let len_bytes = data
                     .get(cursor..cursor + 4)
                     .ok_or_else(|| Error::invalid_input("PLAIN byte array length truncated"))?;
                 let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+                let value_start = cursor + 4;
+                let value_end = value_start
+                    .checked_add(len)
+                    .ok_or_else(|| Error::invalid_input("PLAIN byte array length overflow"))?;
                 let bytes = data
-                    .get(cursor + 4..cursor + 4 + len)
+                    .get(value_start..value_end)
                     .ok_or_else(|| Error::invalid_input("PLAIN byte array truncated"))?;
                 out.extend_from_slice(bytes);
-                cursor += 4 + len;
-                offsets.push(out.len() as u32);
+                cursor = value_end;
+                offsets.push(out.len());
             }
             Values::Bytes {
                 data: out,
@@ -552,16 +555,19 @@ pub(crate) fn decode_plain_values(
         }
         PhysicalType::FixedLenByteArray(len) => {
             let len = len.max(0) as usize;
-            if data.len() < count * len {
+            let total = count
+                .checked_mul(len)
+                .ok_or_else(|| Error::invalid_input("PLAIN fixed byte array size overflow"))?;
+            if data.len() < total {
                 return Err(Error::invalid_input(format!(
                     "PLAIN fixed byte array truncated: {} bytes for {}x{len}",
                     data.len(),
                     count
                 )));
             }
-            let offsets = (0..=count).map(|index| (index * len) as u32).collect();
+            let offsets = (0..=count).map(|index| index * len).collect();
             Values::Bytes {
-                data: data[..count * len].to_vec(),
+                data: data[..total].to_vec(),
                 offsets,
             }
         }
@@ -609,7 +615,7 @@ fn merge_values(target: &mut Values, source: Values) -> Result<()> {
                 offsets: source_offsets,
             },
         ) => {
-            let base = data.len() as u32;
+            let base = data.len();
             data.extend(source_data);
             offsets.extend(source_offsets[1..].iter().map(|offset| offset + base));
         }

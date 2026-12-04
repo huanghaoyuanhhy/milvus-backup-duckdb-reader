@@ -122,8 +122,8 @@ fn json_rows_to_entries(data: &ColumnData) -> Result<Vec<(Pk, u64)>> {
                 "deltalog JSON payload contains a NULL row",
             ));
         }
-        let start = offsets[value_index] as usize;
-        let end = offsets[value_index + 1] as usize;
+        let start = offsets[value_index];
+        let end = offsets[value_index + 1];
         value_index += 1;
         let text = std::str::from_utf8(&bytes[start..end])
             .map_err(|error| Error::invalid_input(format!("deltalog row is not UTF-8: {error}")))?;
@@ -191,7 +191,7 @@ fn pk_column(data: &ColumnData) -> Result<Vec<Pk>> {
         Values::Bytes { data: bytes, offsets } => {
             let mut pks = Vec::with_capacity(offsets.len().saturating_sub(1));
             for window in offsets.windows(2) {
-                let text = std::str::from_utf8(&bytes[window[0] as usize..window[1] as usize])
+                let text = std::str::from_utf8(&bytes[window[0]..window[1]])
                     .map_err(|error| {
                         Error::invalid_input(format!("deltalog string pk is not UTF-8: {error}"))
                     })?;
