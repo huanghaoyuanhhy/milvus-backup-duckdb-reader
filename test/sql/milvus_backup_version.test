@@ -14,3 +14,8 @@ query T
 SELECT milvus_backup_version();
 ----
 milvus_backup 0.1.1
+
+query T
+SELECT categories FROM duckdb_functions() WHERE function_name = 'milvus_backup_version';
+----
+[milvus]
