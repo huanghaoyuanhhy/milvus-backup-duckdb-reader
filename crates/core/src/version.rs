@@ -2,32 +2,22 @@ use duckdb_neo::{
     DuckDBType, Result,
     connection::Context,
     extension::Extension,
-    scalar::{ScalarCallbacks, ScalarFunctionBuilder, ScalarInitCallbacks},
+    scalar::{ScalarCallbacks, ScalarFunctionBuilder},
     signature::{FunctionDocumentationBuilder, SignatureBuilder},
     vector::{Unknown, Vector},
 };
 
 pub(crate) struct VersionScalar;
 
-impl ScalarInitCallbacks for VersionScalar {
-    fn init(
-        &self,
-        _context: &Context,
-        _bind_data: Option<&Self::BindData>,
-    ) -> Result<Self::InitData> {
-        Ok(concat!("milvus_backup ", env!("CARGO_PKG_VERSION")).to_string())
-    }
-}
-
 impl ScalarCallbacks for VersionScalar {
     type BindData = ();
-    type InitData = String;
+    type InitData = ();
 
     fn exec(
         &self,
         _context: &Context,
         _bind_data: Option<&Self::BindData>,
-        init_data: Option<&mut Self::InitData>,
+        _init_data: Option<&mut Self::InitData>,
         _vectors: &mut duckdb_neo::data_chunk::VectorCollection,
         output: Vector<'_, Unknown>,
     ) -> Result<()> {
@@ -35,7 +25,7 @@ impl ScalarCallbacks for VersionScalar {
         let mut output = output.cast::<String>()?;
         output.set_size(1)?;
         let mut writer = output.writer()?;
-        writer.set(0, init_data.unwrap().as_str())?;
+        writer.set(0, concat!("milvus_backup ", env!("CARGO_PKG_VERSION")))?;
         Ok(())
     }
 }
@@ -53,7 +43,6 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
             ),
         VersionScalar,
     )
-    .with_init()
     .register(extension)?;
 
     Ok(())
