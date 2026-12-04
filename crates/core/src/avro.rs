@@ -112,7 +112,7 @@ enum AvroSchema {
     Array(Box<AvroSchema>),
     Map(Box<AvroSchema>),
     Enum,
-    Fixed,
+    Fixed(usize),
     /// Union of branch schemas; branch 0 index precedes the value on the wire.
     Union(Vec<AvroSchema>),
     Record(Vec<(String, AvroSchema)>),
@@ -181,8 +181,36 @@ fn parse_schema(value: &serde_json::Value, names: &mut HashMap<String, AvroSchem
             )?;
             Ok(AvroSchema::Map(Box::new(values)))
         }
-        "enum" => Ok(AvroSchema::Enum),
-        "fixed" => Ok(AvroSchema::Fixed),
+        "enum" => {
+            if let Some(name) = object
+                .get("name")
+                .and_then(|n| n.as_str())
+                .filter(|n| !n.is_empty())
+            {
+                names.insert(name.to_string(), AvroSchema::Enum);
+            }
+            Ok(AvroSchema::Enum)
+        }
+        "fixed" => {
+            let size = object
+                .get("size")
+                .and_then(|s| s.as_u64())
+                .ok_or_else(|| {
+                    Error::invalid_input("avro fixed schema missing non-negative integer size")
+                })?;
+            let size = usize::try_from(size).map_err(|_| {
+                Error::invalid_input(format!("avro fixed schema size {size} exceeds platform usize"))
+            })?;
+            let schema = AvroSchema::Fixed(size);
+            if let Some(name) = object
+                .get("name")
+                .and_then(|n| n.as_str())
+                .filter(|n| !n.is_empty())
+            {
+                names.insert(name.to_string(), schema.clone());
+            }
+            Ok(schema)
+        }
         primitive => named_or_primitive(primitive, names),
     }
 }
@@ -275,9 +303,17 @@ pub(crate) fn read_ocf_records(data: &[u8]) -> Result<Vec<AvroValue>> {
         if block_size < 0 {
             return Err(Error::invalid_input("negative avro block size"));
         }
-        let block_size = block_size as usize;
+        let block_size = usize::try_from(block_size).map_err(|_| {
+            Error::invalid_input(format!(
+                "avro block size {block_size} exceeds platform usize"
+            ))
+        })?;
         let block_start = cursor.pos;
-        if block_start + block_size + 16 > cursor.data.len() {
+        let block_end = block_start
+            .checked_add(block_size)
+            .and_then(|end| end.checked_add(16))
+            .ok_or_else(|| Error::invalid_input("avro block size overflow"))?;
+        if block_end > cursor.data.len() {
             return Err(Error::invalid_input("avro block exceeds the container size"));
         }
         let block = &cursor.data[block_start..block_start + block_size];
@@ -383,6 +419,19 @@ impl Cursor<'_> {
         self.varlong()
     }
 
+    fn read_fixed(&mut self, len: usize) -> Result<&[u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| Error::invalid_input("avro byte length overflow"))?;
+        let bytes = self
+            .data
+            .get(self.pos..end)
+            .ok_or_else(|| Error::invalid_input("avro payload truncated"))?;
+        self.pos = end;
+        Ok(bytes)
+    }
+
     fn read_bytes(&mut self) -> Result<&[u8]> {
         let len = self.varlong()?;
         if len < 0 {
@@ -391,13 +440,13 @@ impl Cursor<'_> {
                 self.pos
             )));
         }
-        let end = self.pos + len as usize;
-        let bytes = self
-            .data
-            .get(self.pos..end)
-            .ok_or_else(|| Error::invalid_input("avro payload truncated"))?;
-        self.pos = end;
-        Ok(bytes)
+        let len = usize::try_from(len).map_err(|_| {
+            Error::invalid_input(format!(
+                "avro byte length {len} exceeds platform usize at offset {}",
+                self.pos
+            ))
+        })?;
+        self.read_fixed(len)
     }
 }
 
@@ -469,7 +518,7 @@ fn read_value(cursor: &mut Cursor<'_>, schema: &AvroSchema) -> Result<AvroValue>
             AvroValue::Map(pairs)
         }
         AvroSchema::Enum => AvroValue::Enum(cursor.varlong()? as i32),
-        AvroSchema::Fixed => AvroValue::Bytes(cursor.read_bytes()?.to_vec()),
+        AvroSchema::Fixed(size) => AvroValue::Bytes(cursor.read_fixed(*size)?.to_vec()),
         AvroSchema::Union(branches) => {
             let index = cursor.varlong()?;
             if index < 0 {
@@ -661,5 +710,39 @@ mod tests {
         );
         let err = read_ocf_records(&container).unwrap_err();
         assert!(err.to_string().contains("unsupported avro container codec"));
+    }
+
+    #[test]
+    fn decodes_fixed_bytes_without_length_prefix_and_named_ref() {
+        let schema = r#"{"type":"record","name":"R","fields":[
+            {"name":"hash","type":{"type":"fixed","name":"Hash4","size":4}},
+            {"name":"next","type":"Hash4"},
+            {"name":"tail","type":"long"}]}"#;
+        // Two 4-byte fixed values written raw (no varint length prefix), followed by zigzag long 21.
+        let body: &[u8] = &[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x2a];
+        let records = read_ocf_records(&ocf(schema, body)).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].field("hash"),
+            Some(&AvroValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]))
+        );
+        assert_eq!(
+            records[0].field("next"),
+            Some(&AvroValue::Bytes(vec![0x01, 0x02, 0x03, 0x04]))
+        );
+        assert_eq!(records[0].field("tail").and_then(AvroValue::as_long), Some(21));
+    }
+
+    #[test]
+    fn rejects_invalid_or_truncated_fixed_fields() {
+        let missing_size = r#"{"type":"record","name":"R","fields":[
+            {"name":"hash","type":{"type":"fixed","name":"Bad"}}]}"#;
+        let err = decode_raw_record(&[], missing_size).unwrap_err();
+        assert!(err.to_string().contains("missing non-negative integer size"));
+
+        let fixed4 = r#"{"type":"record","name":"R","fields":[
+            {"name":"hash","type":{"type":"fixed","name":"Hash4","size":4}}]}"#;
+        let err = decode_raw_record(&[0x01, 0x02, 0x03], fixed4).unwrap_err();
+        assert!(err.to_string().contains("truncated"));
     }
 }

@@ -1253,12 +1253,10 @@ fn take_bytes(values: &parquet::Values, index: usize, field_name: &str) -> Resul
     };
     let start = *offsets
         .get(index)
-        .ok_or_else(|| Error::invalid_input(format!("field {field_name}: page row out of range")))?
-        as usize;
+        .ok_or_else(|| Error::invalid_input(format!("field {field_name}: page row out of range")))?;
     let end = *offsets
         .get(index + 1)
-        .ok_or_else(|| Error::invalid_input(format!("field {field_name}: page row out of range")))?
-        as usize;
+        .ok_or_else(|| Error::invalid_input(format!("field {field_name}: page row out of range")))?;
     Ok(data[start..end].to_vec())
 }
 

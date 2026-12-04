@@ -39,13 +39,26 @@ pub(crate) enum BlockSource {
 unsafe impl Send for BlockSource {}
 unsafe impl Sync for BlockSource {}
 
+fn u64_to_usize(value: u64, what: &str) -> Result<usize> {
+    usize::try_from(value).map_err(|_| {
+        Error::invalid_input(format!(
+            "{what} {value} exceeds platform addressable range"
+        ))
+    })
+}
+
 impl BlockSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let start = u64_to_usize(offset, "file offset")?;
         match self {
-            BlockSource::File(file) => file.read_exact_at(offset as usize, buf),
+            BlockSource::File(file) => file.read_exact_at(start, buf),
             BlockSource::Mem(bytes) => {
-                let start = offset as usize;
-                let end = start + buf.len();
+                let end = start.checked_add(buf.len()).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "read offset overflow: {start} + {}",
+                        buf.len()
+                    ))
+                })?;
                 let src = bytes.get(start..end).ok_or_else(|| {
                     Error::invalid_input(format!(
                         "read {start}..{end} beyond in-memory source of {} bytes",
@@ -87,30 +100,39 @@ impl FileView {
 
     /// A sub-window; used to open one row group of a larger file.
     pub(crate) fn slice(&self, base: u64, len: u64) -> Result<FileView> {
-        if base + len > self.len {
+        let end = base.checked_add(len).ok_or_else(|| {
+            Error::invalid_input(format!("slice range overflow: {base} + {len}"))
+        })?;
+        if end > self.len {
             return Err(Error::invalid_input(format!(
-                "slice {base}..{} beyond file view of {} bytes",
-                base + len,
+                "slice {base}..{end} beyond file view of {} bytes",
                 self.len
             )));
         }
+        let abs_base = self.base.checked_add(base).ok_or_else(|| {
+            Error::invalid_input(format!("slice base overflow: {} + {base}", self.base))
+        })?;
         Ok(FileView {
             source: Arc::clone(&self.source),
-            base: self.base + base,
+            base: abs_base,
             len,
         })
     }
 
     pub(crate) fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        if offset + buf.len() as u64 > self.len {
+        let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+            Error::invalid_input(format!("read range overflow: {offset} + {}", buf.len()))
+        })?;
+        if end > self.len {
             return Err(Error::invalid_input(format!(
-                "read {}..{} beyond file view of {} bytes",
-                offset,
-                offset + buf.len() as u64,
+                "read {offset}..{end} beyond file view of {} bytes",
                 self.len
             )));
         }
-        self.source.read_at(self.base + offset, buf)
+        let abs_offset = self.base.checked_add(offset).ok_or_else(|| {
+            Error::invalid_input(format!("read base overflow: {} + {offset}", self.base))
+        })?;
+        self.source.read_at(abs_offset, buf)
     }
 
     pub(crate) fn read_vec(&self, offset: u64, len: usize) -> Result<Vec<u8>> {

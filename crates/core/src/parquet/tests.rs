@@ -29,7 +29,7 @@ fn drain(reader: &mut ChunkReader) -> (Values, Vec<Option<Vec<u16>>>) {
             Some(existing) => match (existing, page.values) {
                 (Values::Int64(a), Values::Int64(b)) => a.extend(b),
                 (Values::Bytes { data: ad, offsets: ao }, Values::Bytes { data: bd, offsets: bo }) => {
-                    let base = ad.len() as u32;
+                    let base = ad.len();
                     ad.extend(bd);
                     ao.extend(bo[1..].iter().map(|offset| offset + base));
                 }
@@ -167,8 +167,8 @@ fn storage_v1_l0_delta_json_strings() {
         panic!("expected string values, got {values:?}")
     };
     assert_eq!(offsets.len() - 1, 9, "l0 delta deletes 9 rows");
-    let first = &data[offsets[0] as usize..offsets[1] as usize];
-    let last = &data[offsets[8] as usize..offsets[9] as usize];
+    let first = &data[offsets[0]..offsets[1]];
+    let last = &data[offsets[8]..offsets[9]];
     let first = std::str::from_utf8(first).unwrap();
     let last = std::str::from_utf8(last).unwrap();
     assert_eq!(
@@ -278,4 +278,14 @@ fn duckdb_written_nested_list_schema() {
     // [1,2], NULL list, empty list, [3].
     assert_eq!(data.def_levels.as_ref().unwrap(), &[3, 3, 0, 1, 3]);
     assert_eq!(data.values, super::decode::Values::Int32(vec![1, 2, 3]));
+}
+
+#[test]
+fn file_view_rejects_range_overflow_and_out_of_bounds() {
+    let view = FileView::new(Arc::new(BlockSource::Mem(Arc::new(vec![1, 2, 3, 4]))), 0, 4);
+    assert!(view.slice(u64::MAX, 1).is_err());
+    assert!(view.slice(2, 3).is_err());
+    let mut buf = [0u8; 2];
+    assert!(view.read(u64::MAX, &mut buf).is_err());
+    assert!(view.read(3, &mut buf).is_err());
 }
