@@ -16,8 +16,12 @@ use serde::{Deserialize, de::IgnoredAny};
 use duckdb_neo::{
     AsDuckDB, Error, Result,
     bind_arguments::BindArguments,
-    file::{FileBuilder, FileSystem},
+    file::FileSystem,
 };
+
+use crate::io::{parse_json, read_optional, read_required};
+use crate::paths::backup_log_paths;
+use crate::snapshot::{self, SnapshotBackupInfo};
 
 // --- JSON shapes ------------------------------------------------------------
 
@@ -99,7 +103,7 @@ pub(crate) struct CollectionMeta {
     /// Collection-level L0 delta segments (`collection_meta.json` or merged from `full_meta.json`).
     pub(crate) l0_segments: Option<Vec<SegmentMeta>>,
     #[serde(default)]
-    pub(crate) snapshot_backup: Option<crate::snapshot::SnapshotBackupInfo>,
+    pub(crate) snapshot_backup: Option<SnapshotBackupInfo>,
 }
 
 impl CollectionMeta {
@@ -232,27 +236,7 @@ struct FullMetaCollection {
     l0_segments: Vec<SegmentMeta>,
 }
 
-// --- file & JSON readers ----------------------------------------------------
-
-pub(crate) fn read_required(fs: &FileSystem, path: &str) -> Result<Vec<u8>> {
-    read_optional(fs, path)?.ok_or_else(|| Error::invalid_input(format!("file not found: {path}")))
-}
-
-pub(crate) fn read_optional(fs: &FileSystem, path: &str) -> Result<Option<Vec<u8>>> {
-    if !fs.exists(path)? {
-        return Ok(None);
-    }
-    let file = FileBuilder::new(fs, path)?.read().open()?;
-    let size = usize::try_from(file.size()?).map_err(|_| {
-        Error::invalid_input(format!("file {path} exceeds platform addressable size"))
-    })?;
-    Ok(Some(file.read_at(0, size)?))
-}
-
-pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &str) -> Result<T> {
-    serde_json::from_slice(bytes)
-        .map_err(|error| Error::invalid_input(format!("failed to parse {path}: {error}")))
-}
+// --- meta JSON readers ------------------------------------------------------
 
 pub(crate) fn read_infos<T: serde::de::DeserializeOwned>(
     fs: &FileSystem,
@@ -396,7 +380,7 @@ impl CollectionStats {
         let counts = coll
             .snapshot_backup
             .as_ref()
-            .and_then(|sb| crate::snapshot::count_bundle(fs, dir, sb).ok());
+            .and_then(|sb| snapshot::count_bundle(fs, dir, sb).ok());
         match counts {
             Some(counts) => {
                 let empty = counts.segment_count == 0;
@@ -592,6 +576,133 @@ impl LevelAttribution {
             segment_count,
             num_rows_inserted,
             has_delete_logs,
+        }
+    }
+}
+
+// --- unified segment split discovery ----------------------------------------
+
+/// One data segment's insert files, ready for parallel claiming by the scan
+/// operator. L0 segments are tombstone sources, not splits.
+pub(crate) struct SegmentSplit {
+    pub(crate) segment_id: i64,
+    /// Every insert-log file of the segment, in meta order. Milvus 2.6+
+    /// writes column-group ids (or nothing) into the meta's `fieldID`, so the
+    /// true field mapping is discovered by opening each file at task-cursor
+    /// build time (envelope descriptor / parquet field ids); `declared` is
+    /// only a fallback for footers without field-id annotations.
+    pub(crate) files: Vec<SegmentFile>,
+}
+
+pub(crate) struct SegmentFile {
+    pub(crate) candidates: Vec<String>,
+    /// `fieldID` the meta attributes this file to, when present.
+    pub(crate) declared: Option<i64>,
+}
+
+/// Discovered segment splits, deduped backup-relative deltalog candidate lists,
+/// and row-count upper bound for one collection across either backup format.
+pub(crate) struct CollectionSplits {
+    pub(crate) segments: Vec<SegmentSplit>,
+    pub(crate) delta_sources: Vec<Vec<String>>,
+    pub(crate) estimated_rows: u64,
+}
+
+impl CollectionSplits {
+    pub(crate) fn load(
+        fs: &FileSystem<'_>,
+        dir: &str,
+        is_snapshot: bool,
+        collection_arg: &str,
+        collection_id: i64,
+        target: &CollectionMeta,
+    ) -> Result<Self> {
+        if is_snapshot {
+            let snapshot_backup = target.snapshot_backup.as_ref().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "collection {collection_arg} is in a snapshot-format backup but records no \
+                     snapshot bundle path; the backup was written by an older milvus-backup"
+                ))
+            })?;
+            let bundle = snapshot::load_bundle(fs, dir, snapshot_backup)?;
+            let splits = snapshot::collect_splits(fs, dir, &bundle)?;
+            let segments = splits
+                .segments
+                .into_iter()
+                .map(|seg| SegmentSplit {
+                    segment_id: seg.segment_id,
+                    files: seg
+                        .files
+                        .into_iter()
+                        .map(|file| SegmentFile {
+                            candidates: vec![file.path],
+                            declared: file.declared_field_id,
+                        })
+                        .collect(),
+                })
+                .collect();
+            let delta_sources = splits
+                .delta_sources
+                .into_iter()
+                .map(|path| vec![path])
+                .collect();
+            Ok(CollectionSplits {
+                segments,
+                delta_sources,
+                estimated_rows: splits.estimated_rows,
+            })
+        } else {
+            let levels = LevelAttribution::load(fs, dir)?;
+            let mut segments = Vec::new();
+            let mut delta_sources: Vec<Vec<String>> = Vec::new();
+            let mut estimated_rows = 0u64;
+            for segment in levels.owned_segments(collection_id) {
+                if segment.is_l0.unwrap_or(false) || !segment.has_insert_logs() {
+                    collect_delta_candidates(segment, &mut delta_sources);
+                    continue;
+                }
+                let mut files: Vec<SegmentFile> = Vec::new();
+                for field_log in &segment.binlogs {
+                    for binlog_entry in &field_log.binlogs {
+                        let Some(log_path) = &binlog_entry.log_path else { continue };
+                        let candidates =
+                            backup_log_paths(log_path, segment.group_id, segment.partition_id)?;
+                        files.push(SegmentFile {
+                            candidates,
+                            declared: field_log.field_id,
+                        });
+                    }
+                }
+                collect_delta_candidates(segment, &mut delta_sources);
+                estimated_rows += segment.num_of_rows.unwrap_or(0).max(0) as u64;
+                segments.push(SegmentSplit {
+                    segment_id: segment.segment_id.unwrap_or(-1),
+                    files,
+                });
+            }
+            for l0 in target.l0_segments.as_deref().unwrap_or_default() {
+                collect_delta_candidates(l0, &mut delta_sources);
+            }
+            segments.sort_by_key(|split| split.segment_id);
+            Ok(CollectionSplits {
+                segments,
+                delta_sources,
+                estimated_rows,
+            })
+        }
+    }
+}
+
+fn collect_delta_candidates(segment: &SegmentMeta, out: &mut Vec<Vec<String>>) {
+    for field_log in &segment.deltalogs {
+        for binlog_entry in &field_log.binlogs {
+            let Some(log_path) = &binlog_entry.log_path else { continue };
+            if let Ok(candidates) =
+                backup_log_paths(log_path, segment.group_id, segment.partition_id)
+                && !out.iter().any(|existing| existing.first() == candidates.first())
+            {
+                out.push(candidates);
+            }
         }
     }
 }

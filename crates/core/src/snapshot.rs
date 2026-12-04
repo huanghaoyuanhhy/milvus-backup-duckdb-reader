@@ -36,8 +36,7 @@ use serde::Deserialize;
 use duckdb_neo::{Error, Result, file::FileSystem};
 
 use crate::avro::{self, AvroValue};
-use crate::meta::{BinlogRef, FieldBinlog, parse_json, read_required};
-use crate::scan::{SegmentFile, SegmentTask};
+use crate::io::{parse_json, read_required};
 
 /// `CollectionBackupInfo.snapshot_backup` (milvus-backup `core/proto/backup.proto`).
 #[derive(Deserialize)]
@@ -158,11 +157,23 @@ pub(crate) struct LoadedBundle {
     metadata: SnapshotMetadata,
 }
 
-/// The pieces `milvus_backup_scan` derives from a bundle instead of the
-/// binlog-format level files.
-pub(crate) struct SnapshotPlan {
-    pub(crate) tasks: Vec<SegmentTask>,
-    pub(crate) delta_sources: Vec<Vec<String>>,
+/// One data file resolved from a snapshot bundle (path relative to the backup
+/// directory).
+pub(crate) struct SnapshotFile {
+    pub(crate) path: String,
+    pub(crate) declared_field_id: Option<i64>,
+}
+
+/// One data segment discovered inside a snapshot bundle.
+pub(crate) struct SnapshotSegment {
+    pub(crate) segment_id: i64,
+    pub(crate) files: Vec<SnapshotFile>,
+}
+
+/// The segment splits and delta log paths derived from a snapshot bundle.
+pub(crate) struct SnapshotSplits {
+    pub(crate) segments: Vec<SnapshotSegment>,
+    pub(crate) delta_sources: Vec<String>,
     pub(crate) estimated_rows: u64,
 }
 
@@ -223,13 +234,13 @@ fn normalize_key(key: &str) -> &str {
     key
 }
 
-/// Build the scan plan: one task per data segment, tombstone sources from
-/// every deltalog, row estimate from the manifests.
-pub(crate) fn build_plan(
+/// Discover segment splits, deltalog paths, and row estimate from a snapshot
+/// bundle's segment manifests.
+pub(crate) fn collect_splits(
     fs: &FileSystem<'_>,
     dir: &str,
     bundle: &LoadedBundle,
-) -> Result<SnapshotPlan> {
+) -> Result<SnapshotSplits> {
     // segment_id -> milvus-storage manifest reference (storage v2/v3).
     let storage_manifests: HashMap<i64, &str> = bundle
         .metadata
@@ -240,8 +251,8 @@ pub(crate) fn build_plan(
         })
         .collect();
 
-    let mut tasks = Vec::new();
-    let mut delta_sources: Vec<Vec<String>> = Vec::new();
+    let mut segments = Vec::new();
+    let mut delta_sources: Vec<String> = Vec::new();
     let mut estimated_rows = 0u64;
 
     for manifest_path in &bundle.metadata.manifest_list {
@@ -255,16 +266,10 @@ pub(crate) fn build_plan(
 
         // Delta logs are datapb binlog-format files in every storage version.
         for field_log in &segment.deltalogs {
-            for entry in &field_log.binlogs {
-                let Some(log_path) = &entry.log_path else {
-                    continue;
-                };
+            for log_path in &field_log.log_paths {
                 let resolved = resolve_bundle_key(log_path)?;
-                if !delta_sources
-                    .iter()
-                    .any(|existing| existing.first() == Some(&resolved))
-                {
-                    delta_sources.push(vec![resolved]);
+                if !delta_sources.iter().any(|existing| existing == &resolved) {
+                    delta_sources.push(resolved);
                 }
             }
         }
@@ -293,12 +298,11 @@ pub(crate) fn build_plan(
                 .binlogs
                 .iter()
                 .flat_map(|field_log| {
-                    field_log.binlogs.iter().filter_map(|entry| {
-                        let log_path = entry.log_path.as_deref()?;
+                    field_log.log_paths.iter().filter_map(|log_path| {
                         let resolved = resolve_bundle_key(log_path).ok()?;
-                        Some(SegmentFile {
-                            candidates: vec![resolved],
-                            declared: field_log.field_id,
+                        Some(SnapshotFile {
+                            path: resolved,
+                            declared_field_id: field_log.field_id,
                         })
                     })
                 })
@@ -306,15 +310,15 @@ pub(crate) fn build_plan(
         };
 
         estimated_rows += segment.num_of_rows.max(0) as u64;
-        tasks.push(SegmentTask {
+        segments.push(SnapshotSegment {
             segment_id: segment.segment_id,
             files,
         });
     }
 
-    tasks.sort_by_key(|task| task.segment_id);
-    Ok(SnapshotPlan {
-        tasks,
+    segments.sort_by_key(|segment| segment.segment_id);
+    Ok(SnapshotSplits {
+        segments,
         delta_sources,
         estimated_rows,
     })
@@ -502,6 +506,12 @@ const MANIFEST_SCHEMA_V2: &str = r#"{
   ]
 }"#;
 
+/// Field-level binlog list extracted from a per-segment Avro manifest record.
+struct ManifestFieldBinlog {
+    field_id: Option<i64>,
+    log_paths: Vec<String>,
+}
+
 /// The fields of the per-segment avro manifest record that the scan needs.
 struct SegmentManifest {
     segment_id: i64,
@@ -510,8 +520,8 @@ struct SegmentManifest {
     segment_level: i64,
     num_of_rows: i64,
     storage_version: i64,
-    binlogs: Vec<FieldBinlog>,
-    deltalogs: Vec<FieldBinlog>,
+    binlogs: Vec<ManifestFieldBinlog>,
+    deltalogs: Vec<ManifestFieldBinlog>,
 }
 
 impl SegmentManifest {
@@ -539,7 +549,7 @@ fn extract_field_binlogs(
     value: Option<&AvroValue>,
     path: &str,
     name: &str,
-) -> Result<Vec<FieldBinlog>> {
+) -> Result<Vec<ManifestFieldBinlog>> {
     let Some(values) = value.and_then(AvroValue::as_array) else {
         return Ok(Vec::new());
     };
@@ -547,25 +557,24 @@ fn extract_field_binlogs(
         .iter()
         .map(|entry| {
             let field_id = entry.field("field_id").and_then(AvroValue::as_long);
-            let mut binlogs = Vec::new();
+            let mut log_paths = Vec::new();
+            let mut binlog_count = 0usize;
             if let Some(list) = entry.field("binlogs").and_then(AvroValue::as_array) {
+                binlog_count = list.len();
                 for binlog in list {
-                    binlogs.push(BinlogRef {
-                        log_path: binlog
-                            .field("log_path")
-                            .and_then(AvroValue::as_str)
-                            .map(str::to_string),
-                    });
+                    if let Some(log_path) = binlog.field("log_path").and_then(AvroValue::as_str) {
+                        log_paths.push(log_path.to_string());
+                    }
                 }
             }
-            if binlogs.is_empty() {
+            if binlog_count == 0 {
                 return Err(Error::invalid_input(format!(
                     "snapshot manifest {path} has a {name} entry with no binlogs"
                 )));
             }
-            Ok(FieldBinlog {
+            Ok(ManifestFieldBinlog {
                 field_id,
-                binlogs,
+                log_paths,
             })
         })
         .collect()
@@ -578,7 +587,7 @@ fn milvus_storage_files(
     fs: &FileSystem<'_>,
     dir: &str,
     reference: &str,
-) -> Result<Vec<SegmentFile>> {
+) -> Result<Vec<SnapshotFile>> {
     let (version, base_path) = parse_manifest_reference(reference)?;
     let base = format!("{dir}/{}", resolve_bundle_key(&base_path)?);
     let manifest_path = format!("{base}/_metadata/manifest-{version}.avro");
@@ -632,9 +641,9 @@ fn milvus_storage_files(
                 format!("{base}/_data/{path}")
             };
             let resolved = resolve_bundle_key(&key)?;
-            files.push(SegmentFile {
-                candidates: vec![resolved],
-                declared: None,
+            files.push(SnapshotFile {
+                path: resolved,
+                declared_field_id: None,
             });
         }
     }

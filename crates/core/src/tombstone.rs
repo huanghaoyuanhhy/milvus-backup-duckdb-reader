@@ -20,7 +20,8 @@ use duckdb_neo::{Error, Result};
 use serde::Deserialize;
 
 use crate::binlog::{self, BinlogKind};
-use crate::parquet::{self, ChunkReader, ColumnData, FileView, PhysicalType, Values};
+use crate::io::FileView;
+use crate::parquet::{self, ChunkReader, ColumnData, PhysicalType, Values};
 
 /// A primary key value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -219,7 +220,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::parquet::{BlockSource, FileView};
+    use crate::io::{BlockSource, FileView};
 
     fn l0_delta_view() -> FileView {
         let path = format!(

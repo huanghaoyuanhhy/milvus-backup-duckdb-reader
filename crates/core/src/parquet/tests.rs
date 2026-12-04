@@ -4,10 +4,11 @@
 
 use std::sync::Arc;
 
-use super::{BlockSource, FileView, read_footer};
+use super::read_footer;
 use super::decode::{ChunkReader, Values};
 use super::footer::{LogicalKind, PhysicalType};
 use crate::binlog::{self, BinlogKind};
+use crate::io::{BlockSource, FileView};
 
 fn view(name: &str) -> FileView {
     let path = format!("{}/testdata/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -278,14 +279,4 @@ fn duckdb_written_nested_list_schema() {
     // [1,2], NULL list, empty list, [3].
     assert_eq!(data.def_levels.as_ref().unwrap(), &[3, 3, 0, 1, 3]);
     assert_eq!(data.values, super::decode::Values::Int32(vec![1, 2, 3]));
-}
-
-#[test]
-fn file_view_rejects_range_overflow_and_out_of_bounds() {
-    let view = FileView::new(Arc::new(BlockSource::Mem(Arc::new(vec![1, 2, 3, 4]))), 0, 4);
-    assert!(view.slice(u64::MAX, 1).is_err());
-    assert!(view.slice(2, 3).is_err());
-    let mut buf = [0u8; 2];
-    assert!(view.read(u64::MAX, &mut buf).is_err());
-    assert!(view.read(3, &mut buf).is_err());
 }

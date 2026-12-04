@@ -30,24 +30,28 @@ The Cargo workspace contains three crates, with dependency versions managed cent
 | --- | --- |
 | `crates/native` (`milvus_backup`) | Native `cdylib` and DuckDB C Extension API v2 entry point |
 | `crates/wasm` (`milvus_backup_wasm`) | WebAssembly `staticlib` sharing the same entry point |
-| `crates/core` (`milvus_backup_core`) | All extension logic (follows a **one-function-per-file** convention; `lib.rs` only declares modules and calls top-level `register`) |
+| `crates/core` (`milvus_backup_core`) | All extension logic (follows a **one-function-per-module** convention; `lib.rs` only declares modules and calls top-level `register`) |
 
 ### `crates/core/src/` Modules
 
-| Module | Responsibility |
-| --- | --- |
-| `version.rs` | `milvus_backup_version()` scalar function |
-| `backups.rs` | `milvus_backups(root_path)` backup inventory table function (meta JSON only) |
-| `collections.rs` | `milvus_backup_collections(...)` collection/schema table function (meta JSON only) |
-| `scan.rs` | `milvus_backup_scan(...)` table function with projection pushdown, segment batching, and early `LIMIT` |
-| `meta.rs` | Shared meta JSON readers (`backup_meta.json`, `collection_meta.json`, `partition_meta.json`, `segment_meta.json`, and `full_meta.json` for collection-level L0 segments) |
-| `paths.rs` | Reconstructing backup-relative binlog paths across writer generations (`group_id` layout differences and L0 partition `-1`) |
-| `schema.rs` | Milvus collection schema parsing and Milvus → DuckDB type mapping |
-| `binlog.rs` | Storage-v1 event envelope (`0xfffabc`) and storage-v2 bare Parquet dispatch |
-| `parquet/` | Minimal in-house Parquet reader over `FileView` (PLAIN + dictionary, RLE/bit-packed levels, ZSTD/Snappy/uncompressed, 3-level `LIST`) |
-| `snapshot.rs` | Milvus 3.0 snapshot bundle walker (`bundle/exports/<uuid>/...`) |
-| `avro.rs` | Generic Avro Object Container File (OCF) decoder for snapshot and `milvus-storage` manifests |
-| `tombstone.rs` | Segment-local delta log and collection-level L0 tombstone decoding across storage-v1/v2 formats |
+Modules are arranged in a strict bottom-up DAG (L0 → L3) with no upward or cyclic dependencies:
+
+| Layer | Module | Responsibility |
+| --- | --- | --- |
+| **L3** | `version.rs` | `milvus_backup_version()` scalar function |
+| **L3** | `backups.rs` | `milvus_backups(root_path)` backup inventory table function (meta JSON only) |
+| **L3** | `collections.rs` | `milvus_backup_collections(...)` collection/schema table function (meta JSON only) |
+| **L3** | `scan/` (`mod.rs`, `cursor.rs`, `decode.rs`, `sink.rs`) | `milvus_backup_scan(...)` table function: DuckDB lifecycle & registration (`mod`), per-segment lockstep cursor & tombstone filtering (`cursor`), logical Parquet/LIST/LOB/sparse decoding (`decode`), and `DataChunk` vector writing (`sink`) |
+| **L3** | `output.rs` | Shared DuckDB `DataChunk` vector helpers used across table functions |
+| **L2** | `meta.rs` | Shared meta JSON models/readers (`backup_meta.json`, `collection_meta.json`, `partition_meta.json`, `segment_meta.json`, `full_meta.json`), unified backup/collection stats, and unified `CollectionSplits` discovery |
+| **L2** | `snapshot.rs` | Milvus 3.0 snapshot bundle walker (`bundle/exports/<uuid>/...`); depends only on `io` and `avro` |
+| **L2** | `paths.rs` | Reconstructing backup-relative binlog paths across writer generations (`group_id` layout differences and L0 partition `-1`) |
+| **L2** | `schema.rs` | Milvus collection schema parsing and Milvus → DuckDB type mapping (`TargetKind`) |
+| **L1** | `binlog.rs` | Storage-v1 event envelope (`0xfffabc`) and storage-v2 bare Parquet dispatch |
+| **L1** | `parquet/` | Minimal in-house Parquet reader over `FileView` (PLAIN + dictionary, RLE/bit-packed levels, ZSTD/Snappy/uncompressed, 3-level `LIST`) |
+| **L1** | `avro.rs` | Generic Avro Object Container File (OCF) and raw binary decoder for snapshot and `milvus-storage` manifests |
+| **L1** | `tombstone.rs` | Segment-local delta log and collection-level L0 tombstone decoding across storage-v1/v2 formats |
+| **L0** | `io.rs` | Base I/O primitives (`BlockSource`, `FileView`, `FileSystem` read/JSON helpers, and candidate path probing) |
 
 ## Key Invariants
 

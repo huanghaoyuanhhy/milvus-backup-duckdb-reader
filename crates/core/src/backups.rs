@@ -27,6 +27,7 @@ use crate::meta::{
     BackupStats, CollectionMeta, LevelAttribution, constant_string, normalize_root,
     read_backup_meta, read_collections,
 };
+use crate::output::write_string_list;
 
 pub(crate) struct BackupsFunction;
 
@@ -158,28 +159,6 @@ impl TableFunctionCallbacks for BackupsFunction {
 
         Ok(())
     }
-}
-
-fn write_string_list(
-    output: &mut DataChunk<'_>,
-    index: usize,
-    values: Option<&[String]>,
-) -> Result<()> {
-    let mut vector = output.get_vector_at_mut::<List<String>>(index)?;
-    vector.set_size(1)?;
-    match values {
-        Some(names) => {
-            vector.set_child_size(names.len())?;
-            vector
-                .list_writer()?
-                .set_elements(0, names.iter().map(|name| Some(name.as_str())))?;
-        }
-        None => {
-            vector.set_child_size(0)?;
-            vector.list_writer()?.set_null(0)?;
-        }
-    }
-    Ok(())
 }
 
 struct BackupRow {
