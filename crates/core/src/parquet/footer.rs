@@ -7,6 +7,7 @@
 use duckdb_neo::{Error, Result};
 
 use super::thrift::{T_BINARY, T_I32, T_I64, T_LIST, T_STRUCT, ThriftReader};
+use crate::io::FileView;
 
 /// parquet `Type` enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +160,7 @@ pub(crate) fn group_field_ids(key_value: &[(String, String)], leaf_count: usize)
 
 /// Read and parse the footer of a parquet file (or of an embedded payload
 /// region; `view` bounds the region). The reader anchors at the region end.
-pub(crate) fn read_footer(view: &super::FileView) -> Result<ParquetMeta> {
+pub(crate) fn read_footer(view: &FileView) -> Result<ParquetMeta> {
     let size = view.size();
     if size < 12 {
         return Err(Error::invalid_input(format!(

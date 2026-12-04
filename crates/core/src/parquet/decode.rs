@@ -13,6 +13,7 @@ use super::codec::decompress;
 use super::footer::{Codec, ColumnChunkMeta, PhysicalType, SchemaLeaf};
 use super::rle::{decode_hybrid, level_bit_width};
 use super::thrift::{ThriftReader, T_I32, T_STRUCT};
+use crate::io::FileView;
 
 const PAGE_TYPE_DATA: i32 = 0;
 const PAGE_TYPE_DICTIONARY: i32 = 2;
@@ -197,7 +198,7 @@ fn parse_kv_page(reader: &mut ThriftReader<'_>) -> Result<Option<(i32, i32)>> {
 /// Sequential reader over one column chunk of one row group. Owns a clone of
 /// the file view, so it can live in per-thread scan state.
 pub(crate) struct ChunkReader {
-    view: super::FileView,
+    view: FileView,
     leaf: SchemaLeaf,
     meta: ColumnChunkMeta,
     dict: Option<Values>,
@@ -207,7 +208,7 @@ pub(crate) struct ChunkReader {
 
 impl ChunkReader {
     pub(crate) fn open(
-        view: super::FileView,
+        view: FileView,
         leaf: SchemaLeaf,
         meta: ColumnChunkMeta,
     ) -> Result<Self> {
@@ -291,7 +292,7 @@ fn codec_code(codec: Codec) -> i32 {
 
 /// Page headers are a few dozen bytes but their exact size is unknown before
 /// parsing; grow the read window until thrift parsing succeeds.
-fn read_header_at(view: &super::FileView, offset: u64) -> Result<(PageHeader, usize)> {
+fn read_header_at(view: &FileView, offset: u64) -> Result<(PageHeader, usize)> {
     if offset >= view.size() {
         return Err(Error::invalid_input(format!(
             "page offset {offset} beyond end of parquet region ({} bytes)",
@@ -315,7 +316,7 @@ fn read_header_at(view: &super::FileView, offset: u64) -> Result<(PageHeader, us
 }
 
 fn read_dictionary_page(
-    view: &super::FileView,
+    view: &FileView,
     offset: u64,
     codec: Codec,
     physical: PhysicalType,

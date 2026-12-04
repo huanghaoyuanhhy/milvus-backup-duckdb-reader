@@ -12,12 +12,10 @@
 //! All integers are little-endian; Go's binary.Read writes sequential
 //! (unaligned) struct fields.
 
-use std::sync::Arc;
-
-use duckdb_neo::{Error, Result, file::File};
+use duckdb_neo::{Error, Result};
 use serde::Deserialize;
 
-use crate::parquet::FileView;
+use crate::io::FileView;
 
 pub(crate) const V1_MAGIC: i32 = 0xfffabc;
 
@@ -105,12 +103,6 @@ pub(crate) fn sniff(view: &FileView) -> Result<BinlogKind> {
             magic
         )))
     }
-}
-
-/// Open a backup binlog file as a view over its bytes.
-pub(crate) fn open_view(file: File) -> Result<FileView> {
-    let len = file.size()?;
-    Ok(FileView::new(Arc::new(crate::parquet::BlockSource::File(file)), 0, len))
 }
 
 /// Parse the v1 envelope: descriptor + data events. Payload bytes are left in

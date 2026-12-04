@@ -24,6 +24,7 @@ use crate::meta::{
     BackupMeta, CollectionMeta, CollectionStats, IndexMeta, LevelAttribution, backup_dir,
     constant_string, normalize_root, read_backup_meta, read_required_collections,
 };
+use crate::output::write_string_list;
 use crate::schema::{consistency_level_name, data_type_name};
 
 pub(crate) struct CollectionsFunction {
@@ -204,28 +205,6 @@ fn bind_backup_dir(
 
     let backup_name = provided_name.or(backup_meta.name);
     Ok(BindData { backup_name, rows })
-}
-
-fn write_string_list(
-    output: &mut DataChunk<'_>,
-    index: usize,
-    values: Option<&[String]>,
-) -> Result<()> {
-    let mut vector = output.get_vector_at_mut::<List<String>>(index)?;
-    vector.set_size(1)?;
-    match values {
-        Some(names) => {
-            vector.set_child_size(names.len())?;
-            vector
-                .list_writer()?
-                .set_elements(0, names.iter().map(|name| Some(name.as_str())))?;
-        }
-        None => {
-            vector.set_child_size(0)?;
-            vector.list_writer()?.set_null(0)?;
-        }
-    }
-    Ok(())
 }
 
 struct CollectionRow {
