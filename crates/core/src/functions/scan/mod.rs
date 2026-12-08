@@ -41,14 +41,15 @@ use duckdb_neo::{
     },
 };
 
-use crate::io::{FileView, open_first_candidate};
-use crate::meta::{
+use crate::backup::meta::{
     CollectionSplits, SegmentSplit, SplitSource, read_backup_meta, read_required_collections,
     resolve_collection,
 };
-use crate::output::{backup_dir, constant_string, normalize_root, optional_bool, set_column_size};
-use crate::schema::{self, MilvusField, TargetKind};
-use crate::tombstone::Tombstones;
+use crate::backup::schema::{self, MilvusField, TargetKind};
+use crate::format::tombstone::Tombstones;
+use crate::io::{FileView, open_first_candidate};
+
+use super::output::{backup_dir, constant_string, normalize_root, optional_bool, set_column_size};
 
 use cursor::TaskCursor;
 use sink::logical_type_for;

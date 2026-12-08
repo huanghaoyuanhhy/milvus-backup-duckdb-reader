@@ -7,11 +7,11 @@ use std::collections::VecDeque;
 
 use duckdb_neo::{Error, Result, data_chunk::DataChunk, file::FileSystem};
 
-use crate::meta::SegmentSplit;
-use crate::parquet::{self, ChunkReader, Values};
-use crate::schema::{self, TargetKind};
-use crate::segment::{FieldChunk, ResolvedSegment};
-use crate::tombstone::Tombstones;
+use crate::backup::meta::SegmentSplit;
+use crate::backup::schema::{self, TargetKind};
+use crate::backup::segment::{FieldChunk, ResolvedSegment};
+use crate::format::parquet::{self, ChunkReader, Values};
+use crate::format::tombstone::Tombstones;
 
 use super::decode::{ColumnBatch, FlatBatch, ListBatch, SparseBatch, bytes_slice};
 use super::sink::{RowSelection, write_all_null, write_column_batch};

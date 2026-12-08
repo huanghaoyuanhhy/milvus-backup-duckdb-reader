@@ -28,11 +28,12 @@ use duckdb_neo::{
     types::List,
 };
 
-use crate::meta::{
+use crate::backup::meta::{
     CollectionMeta, CollectionStats, LevelAttribution, read_backup_meta, read_required_collections,
 };
-use crate::output::{backup_dir, constant_string, normalize_root, write_string_list};
-use crate::schema::{consistency_level_name, data_type_name};
+use crate::backup::schema::{consistency_level_name, data_type_name};
+
+use super::output::{backup_dir, constant_string, normalize_root, write_string_list};
 
 pub(crate) struct CollectionsFunction {
     at_path: bool,

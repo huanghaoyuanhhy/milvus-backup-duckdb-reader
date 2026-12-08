@@ -35,7 +35,7 @@ use serde::Deserialize;
 
 use duckdb_neo::{Error, Result, file::FileSystem};
 
-use crate::avro::{self, AvroValue};
+use crate::format::avro::{self, AvroValue};
 use crate::io::{parse_json, read_required};
 
 /// `CollectionBackupInfo.snapshot_backup` (milvus-backup `core/proto/backup.proto`).
@@ -691,7 +691,7 @@ mod tests {
     /// collection's five delete tombstones.
     #[test]
     fn decodes_real_v4_l0_manifest() {
-        let bytes = include_bytes!("../../../test/fixtures/avro/l0_segment_manifest_v4.avro");
+        let bytes = include_bytes!("../../../../test/fixtures/avro/l0_segment_manifest_v4.avro");
         let schema = segment_manifest_schema(4).unwrap();
         let record = avro::decode_raw_record(bytes, schema).unwrap();
         assert_eq!(

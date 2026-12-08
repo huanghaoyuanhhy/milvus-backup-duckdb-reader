@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::read_footer;
 use super::decode::{ChunkReader, Values};
 use super::footer::{LogicalKind, PhysicalType};
-use crate::binlog::{self, BinlogKind};
+use crate::format::binlog::{self, BinlogKind};
 use crate::io::{BlockSource, FileView};
 
 fn view(name: &str) -> FileView {
