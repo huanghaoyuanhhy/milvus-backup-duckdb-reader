@@ -212,7 +212,7 @@ impl TableFunctionCallbacks for ScanFunction {
         if global.estimated_rows == 0 {
             return Ok(None);
         }
-        let done = global.rows_done.load(Ordering::SeqCst);
+        let done = global.rows_done.load(Ordering::Relaxed);
         Ok(Some((done as f64 / global.estimated_rows as f64).min(1.0)))
     }
 
@@ -248,20 +248,22 @@ impl TableFunctionCallbacks for ScanFunction {
             .collect::<Result<Vec<_>>>()?;
 
         let global_tombstones = global.global_tombstones.as_deref();
-        if local.cursor.is_none() {
-            let fs = FileSystem::new(context)?;
-            local.cursor = Some(TaskCursor::open(
-                &fs,
-                &bind_data.dir,
-                &bind_data.columns,
-                bind_data.pk_field_id,
-                &global.splits[task_index],
-                &projection,
-                bind_data.apply_deletes,
-                global_tombstones,
-            )?);
-        }
-        let cursor = local.cursor.as_mut().expect("cursor built above");
+        let cursor = match &mut local.cursor {
+            Some(cursor) => cursor,
+            cursor @ None => {
+                let fs = FileSystem::new(context)?;
+                cursor.insert(TaskCursor::open(
+                    &fs,
+                    &bind_data.dir,
+                    &bind_data.columns,
+                    bind_data.pk_field_id,
+                    &global.splits[task_index],
+                    &projection,
+                    bind_data.apply_deletes,
+                    global_tombstones,
+                )?)
+            }
+        };
 
         let rows = cursor.fill_chunk(
             &bind_data.columns,
@@ -277,7 +279,7 @@ impl TableFunctionCallbacks for ScanFunction {
         }
         global
             .rows_done
-            .fetch_add(rows as u64, Ordering::SeqCst);
+            .fetch_add(rows as u64, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -301,7 +303,7 @@ impl TableClaimBatchCallbacks for ScanFunction {
         let Some(global) = global_state else {
             return Err(Error::api_error("scan global state missing"));
         };
-        let claimed = global.next_task.fetch_add(1, Ordering::SeqCst);
+        let claimed = global.next_task.fetch_add(1, Ordering::Relaxed);
         if claimed >= global.splits.len() {
             local.task_index = None;
             local.cursor = None;
@@ -507,7 +509,5 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
     .with_projection_pushdown(true)
     .with_claim_batch()
     .with_progress()
-    .register(extension)?;
-
-    Ok(())
+    .register(extension)
 }

@@ -159,7 +159,6 @@ impl TaskCursor {
 
         loop {
             let mut min_rem: Option<usize> = None;
-            let mut any_row = false;
             let mut exhausted_field: Option<String> = None;
 
             for column in &mut self.columns {
@@ -167,7 +166,6 @@ impl TaskCursor {
                     field.ensure_loaded()?;
                     let rem = field.remaining();
                     if rem > 0 {
-                        any_row = true;
                         min_rem = Some(match min_rem {
                             Some(current) => current.min(rem),
                             None => rem,
@@ -178,9 +176,9 @@ impl TaskCursor {
                 }
             }
 
-            if !any_row {
+            let Some(min_rem) = min_rem else {
                 return Ok(0);
-            }
+            };
             // Cross-field alignment: every field-backed cursor must move in
             // lockstep; a cursor that ran dry while others still have rows means
             // a corrupt segment.
@@ -192,7 +190,7 @@ impl TaskCursor {
                 )));
             }
 
-            let step = min_rem.expect("any_row implies min_rem").min(max_rows);
+            let step = min_rem.min(max_rows);
 
             // Evaluate delete filtering across the `step` rows in lockstep.
             let use_offsets = if let Some((pk_index, ts_index)) = self.filter {
@@ -235,10 +233,12 @@ impl TaskCursor {
                         write_all_null(output, out_index, target, out_rows)?;
                     }
                     ColumnCursor::Field(field) => {
-                        let batch = field
-                            .batch
-                            .as_ref()
-                            .expect("non-empty field cursor holds a batch");
+                        let Some(batch) = field.batch.as_ref() else {
+                            return Err(Error::api_error(format!(
+                                "segment {}: field {} cursor missing batch",
+                                self.segment_id, field.field_name
+                            )));
+                        };
                         write_column_batch(
                             output,
                             out_index,

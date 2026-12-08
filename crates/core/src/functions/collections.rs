@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use duckdb_neo::{
-    AsDuckDB, DuckDBType, Result,
+    AsDuckDB, DuckDBType, Error, Result,
     bind_arguments::BindArguments,
     connection::Context,
     data_chunk::DataChunk,
@@ -135,12 +135,13 @@ impl TableFunctionCallbacks for CollectionsFunction {
         output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
-        let global = global_state.expect("global state is always created by init_global_state");
-        let claimed = global.next_collection.fetch_add(1, Ordering::SeqCst);
+        let Some(global) = global_state else {
+            return Err(Error::api_error("collections global state missing"));
+        };
+        let claimed = global.next_collection.fetch_add(1, Ordering::Relaxed);
 
         if claimed >= bind_data.colls.len() {
-            output.get_vector_at_mut::<String>(0)?.set_size(0)?;
-            return Ok(());
+            return output.get_vector_at_mut::<String>(0)?.set_size(0);
         }
 
         let coll = &bind_data.colls[claimed];
@@ -297,7 +298,5 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
             ),
         CollectionsFunction { at_path: true },
     )
-    .register(extension)?;
-
-    Ok(())
+    .register(extension)
 }

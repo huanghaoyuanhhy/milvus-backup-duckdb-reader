@@ -16,7 +16,5 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
     backups::register(extension)?;
     collections::register(extension)?;
     scan::register(extension)?;
-    version::register(extension)?;
-
-    Ok(())
+    version::register(extension)
 }

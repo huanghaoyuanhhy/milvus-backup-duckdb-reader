@@ -142,13 +142,16 @@ impl TableFunctionCallbacks for BackupsFunction {
         output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
-        let global = global_state.expect("global state is always created by init_global_state");
-        let local = local_state.expect("local state is always created by init_local_state");
-        let index = global.next_backup.fetch_add(1, Ordering::SeqCst);
+        let Some(global) = global_state else {
+            return Err(Error::api_error("backups global state missing"));
+        };
+        let Some(local) = local_state else {
+            return Err(Error::api_error("backups local state missing"));
+        };
+        let index = global.next_backup.fetch_add(1, Ordering::Relaxed);
 
         if index >= global.backup_dirs.len() {
-            output.get_vector_at_mut::<String>(0)?.set_size(0)?;
-            return Ok(());
+            return output.get_vector_at_mut::<String>(0)?.set_size(0);
         }
 
         let dir = global.backup_dirs[index].as_str();
@@ -309,7 +312,5 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
         BackupsFunction,
     )
     .with_partitioning()
-    .register(extension)?;
-
-    Ok(())
+    .register(extension)
 }
