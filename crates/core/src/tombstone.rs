@@ -30,34 +30,66 @@ pub(crate) enum Pk {
     Str(String),
 }
 
-/// pk -> maximum delete timestamp.
+/// pk -> maximum delete timestamp, split by key type so string PK probes
+/// borrow `&str` without per-row allocations.
 #[derive(Debug, Default)]
 pub(crate) struct Tombstones {
-    by_pk: HashMap<Pk, u64>,
+    int_pks: HashMap<i64, u64>,
+    str_pks: HashMap<String, u64>,
 }
 
 impl Tombstones {
     pub(crate) fn is_empty(&self) -> bool {
-        self.by_pk.is_empty()
+        self.int_pks.is_empty() && self.str_pks.is_empty()
     }
 
     /// milvus semantics: a row dies iff a tombstone for its pk carries a
     /// strictly larger timestamp.
+    #[allow(dead_code)] // exercised by unit tests and convenience callers
     pub(crate) fn is_deleted(&self, pk: &Pk, insert_ts: u64) -> bool {
-        self.by_pk
+        match pk {
+            Pk::Int(id) => self.is_deleted_int(*id, insert_ts),
+            Pk::Str(text) => self.is_deleted_str(text, insert_ts),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_deleted_int(&self, pk: i64, insert_ts: u64) -> bool {
+        self.int_pks
+            .get(&pk)
+            .is_some_and(|&delete_ts| delete_ts > insert_ts)
+    }
+
+    #[inline]
+    pub(crate) fn is_deleted_str(&self, pk: &str, insert_ts: u64) -> bool {
+        self.str_pks
             .get(pk)
             .is_some_and(|&delete_ts| delete_ts > insert_ts)
     }
 
     pub(crate) fn record(&mut self, pk: Pk, delete_ts: u64) {
-        self.by_pk
-            .entry(pk)
-            .and_modify(|current| {
-                if delete_ts > *current {
-                    *current = delete_ts;
-                }
-            })
-            .or_insert(delete_ts);
+        match pk {
+            Pk::Int(id) => {
+                self.int_pks
+                    .entry(id)
+                    .and_modify(|current| {
+                        if delete_ts > *current {
+                            *current = delete_ts;
+                        }
+                    })
+                    .or_insert(delete_ts);
+            }
+            Pk::Str(text) => {
+                self.str_pks
+                    .entry(text)
+                    .and_modify(|current| {
+                        if delete_ts > *current {
+                            *current = delete_ts;
+                        }
+                    })
+                    .or_insert(delete_ts);
+            }
+        }
     }
 
     /// Decode one deltalog file (any of the three shapes) into entries.
@@ -256,5 +288,13 @@ mod tests {
         tombstones.record(Pk::Int(1), 60);
         assert!(tombstones.is_deleted(&Pk::Int(1), 69));
         assert!(!tombstones.is_deleted(&Pk::Int(1), 70));
+        assert!(tombstones.is_deleted_int(1, 69));
+        assert!(!tombstones.is_deleted_int(1, 70));
+
+        tombstones.record(Pk::Str("k1".into()), 100);
+        tombstones.record(Pk::Str("k1".into()), 90);
+        assert!(tombstones.is_deleted_str("k1", 99));
+        assert!(!tombstones.is_deleted_str("k1", 100));
+        assert!(!tombstones.is_deleted_str("k2", 0));
     }
 }

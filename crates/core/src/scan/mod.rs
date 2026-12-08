@@ -5,17 +5,25 @@
 //! Two overloads share one execution path via `ScanFunction { at_path }`:
 //! the three-key form locates the backup as `{root_path}/{backup_name}`, while
 //! the two-key form `(path, collection)` takes the backup directory itself.
-//! Bind resolves metadata and segment splits, declares the output schema from
-//! the collection schema, and hands off to parallel `claim_batch` execution
-//! driven by [`cursor::TaskCursor`] and written by [`sink::write_column_cells`].
+//!
+//! Lifecycle alignment with DuckDB's pull-based `TableFunction`:
+//! * `bind`: reads only `backup_meta.json` and `collection_meta.json` to
+//!   declare output columns (`EXPLAIN` / `DESCRIBE` never open manifests or
+//!   segment metadata).
+//! * `init_global_state`: expands segment splits (including Snapshot Avro
+//!   manifests) and loads collection-level L0 tombstones shared across workers.
+//! * `claim_batch` + `exec`: workers claim one segment split at a time, lazily
+//!   load that segment's own deltalogs, stream Parquet pages through
+//!   [`cursor::TaskCursor`], and write directly into DuckDB's `DataChunk` via
+//!   [`sink`].
 
 mod cursor;
 mod decode;
 mod sink;
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use duckdb_neo::{
     Error, Result,
@@ -35,15 +43,15 @@ use duckdb_neo::{
 
 use crate::io::{FileView, open_first_candidate};
 use crate::meta::{
-    CollectionSplits, SegmentSplit, backup_dir, constant_string, normalize_root, read_backup_meta,
-    read_required_collections, resolve_collection,
+    CollectionSplits, SegmentSplit, SplitSource, read_backup_meta, read_required_collections,
+    resolve_collection,
 };
-use crate::output::set_column_size;
+use crate::output::{backup_dir, constant_string, normalize_root, optional_bool, set_column_size};
 use crate::schema::{self, MilvusField, TargetKind};
 use crate::tombstone::Tombstones;
 
 use cursor::TaskCursor;
-use sink::{logical_type_for, write_column_cells};
+use sink::logical_type_for;
 
 pub(crate) struct ScanFunction {
     at_path: bool,
@@ -59,15 +67,10 @@ pub(crate) struct BindData {
     /// Declared output columns in order: system columns first (when
     /// requested), then user fields in schema order.
     columns: Vec<OutputColumn>,
-    /// Data segments sorted by segment id for deterministic claiming; L0
-    /// segments are tombstone sources, not splits.
-    splits: Vec<SegmentSplit>,
-    /// Sum of segment `num_of_rows`; an upper bound (deletes shrink it).
-    estimated_rows: u64,
+    /// Lightweight handle expanded into segment splits in `init_global_state`.
+    split_source: SplitSource,
+    collection_arg: String,
     apply_deletes: bool,
-    /// Backup-relative deltalog candidate lists (deduped), read once by
-    /// `init_global_state` when delete filtering is active.
-    delta_sources: Vec<Vec<String>>,
     pk_field_id: Option<i64>,
     dir: String,
 }
@@ -100,12 +103,16 @@ impl ColumnSource {
 // --- duckdb-neo plumbing ----------------------------------------------------
 
 pub(crate) struct GlobalState {
+    /// Data segments sorted by segment id for deterministic claiming; L0
+    /// segments are collection-wide tombstone sources, not splits.
+    splits: Vec<SegmentSplit>,
     next_task: AtomicUsize,
     rows_done: AtomicU64,
     estimated_rows: u64,
-    /// Built once per scan when delete filtering is active and the backup has
-    /// delta logs; empty otherwise.
-    tombstones: OnceLock<Arc<Tombstones>>,
+    /// Collection-level L0 (and insert-less segment) tombstones shared across
+    /// all workers; segment-local deltalogs are loaded lazily per split in
+    /// `LocalState`.
+    global_tombstones: Option<Arc<Tombstones>>,
 }
 
 pub(crate) struct LocalState {
@@ -141,29 +148,42 @@ impl TableFunctionCallbacks for ScanFunction {
         bind_data: &Self::BindData,
         _column_data: InitColumnData<'_>,
     ) -> Result<Option<Self::GlobalState>> {
-        let tombstones = OnceLock::new();
-        if bind_data.apply_deletes && !bind_data.delta_sources.is_empty() {
-            let built = build_tombstones(context, &bind_data.dir, &bind_data.delta_sources)?;
-            tombstones
-                .set(built)
-                .map_err(|_| Error::api_error("tombstones already built"))?;
+        let fs = FileSystem::new(context)?;
+        let splits = CollectionSplits::load(&fs, &bind_data.dir, &bind_data.split_source)?;
+
+        if bind_data.apply_deletes && bind_data.pk_field_id.is_none() && splits.has_deletes() {
+            return Err(Error::invalid_input(format!(
+                "collection {} has delete logs but its schema has no primary \
+                 key field; pass apply_deletes = false to read raw rows",
+                bind_data.collection_arg
+            )));
         }
+
+        let global_tombstones =
+            if bind_data.apply_deletes && !splits.global_delta_sources.is_empty() {
+                let built = load_tombstones(&fs, &bind_data.dir, &splits.global_delta_sources)?;
+                (!built.is_empty()).then(|| Arc::new(built))
+            } else {
+                None
+            };
+
         Ok(Some(GlobalState {
+            splits: splits.segments,
             next_task: AtomicUsize::new(0),
             rows_done: AtomicU64::new(0),
-            estimated_rows: bind_data.estimated_rows,
-            tombstones,
+            estimated_rows: splits.estimated_rows,
+            global_tombstones,
         }))
     }
 
     fn max_threads(
         &self,
         _context: &Context,
-        bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
+        _bind_data: &Self::BindData,
+        global_state: Option<&Self::GlobalState>,
         _column_data: InitColumnData<'_>,
     ) -> Result<Option<NonZeroUsize>> {
-        Ok(NonZeroUsize::new(bind_data.splits.len()))
+        Ok(global_state.and_then(|global| NonZeroUsize::new(global.splits.len())))
     }
 
     fn init_local_state(
@@ -212,7 +232,7 @@ impl TableFunctionCallbacks for ScanFunction {
         };
         let Some(task_index) = local
             .task_index
-            .filter(|index| *index < bind_data.splits.len())
+            .filter(|index| *index < global.splits.len())
         else {
             // Claimed past the end: nothing to produce.
             for out_index in 0..column_info.count()? {
@@ -226,38 +246,32 @@ impl TableFunctionCallbacks for ScanFunction {
             .map(|position| column_info.get_column_index(position))
             .collect::<Result<Vec<_>>>()?;
 
+        let global_tombstones = global.global_tombstones.as_deref();
         if local.cursor.is_none() {
             let fs = FileSystem::new(context)?;
-            // Delete filtering reads pk + timestamp even when not projected.
-            let tombstones = global.tombstones.get();
-            let filtering = bind_data.apply_deletes
-                && tombstones.is_some_and(|tombstones| !tombstones.is_empty());
             local.cursor = Some(TaskCursor::open(
                 &fs,
                 &bind_data.dir,
                 &bind_data.columns,
                 bind_data.pk_field_id,
-                &bind_data.splits[task_index],
+                &global.splits[task_index],
                 &projection,
-                filtering,
+                bind_data.apply_deletes,
+                global_tombstones,
             )?);
         }
         let cursor = local.cursor.as_mut().expect("cursor built above");
-        let tombstones = global.tombstones.get().map(Arc::as_ref);
 
-        let (rows, col_cells) = cursor.next_chunk(&projection, tombstones, CHUNK_ROWS)?;
+        let rows = cursor.fill_chunk(
+            &bind_data.columns,
+            &projection,
+            global_tombstones,
+            output,
+            CHUNK_ROWS,
+        )?;
         if rows == 0 {
             for out_index in 0..projection.len() {
                 set_column_size(output, out_index, 0)?;
-            }
-        } else {
-            for (out_index, bind_index) in projection.iter().enumerate() {
-                write_column_cells(
-                    output,
-                    out_index,
-                    &bind_data.columns[*bind_index].target,
-                    &col_cells[out_index],
-                )?;
             }
         }
         global
@@ -270,12 +284,13 @@ impl TableFunctionCallbacks for ScanFunction {
 impl TableClaimBatchCallbacks for ScanFunction {
     /// `claim_batch` runs before a thread's first `exec` and after every `exec`
     /// that produced zero rows (split finished) — each call advances to the
-    /// next split. File opening happens lazily in `exec` so this callback never
-    /// blocks other threads on I/O.
+    /// next split and drops the previous split's local cursor/tombstones. File
+    /// opening happens lazily in `exec` so this callback never blocks other
+    /// threads on I/O.
     fn claim_batch(
         &self,
         _context: &Context,
-        bind_data: &Self::BindData,
+        _bind_data: &Self::BindData,
         local_state: Option<&mut Self::LocalState>,
         global_state: Option<&Self::GlobalState>,
     ) -> Result<bool> {
@@ -286,8 +301,9 @@ impl TableClaimBatchCallbacks for ScanFunction {
             return Err(Error::api_error("scan global state missing"));
         };
         let claimed = global.next_task.fetch_add(1, Ordering::SeqCst);
-        if claimed >= bind_data.splits.len() {
+        if claimed >= global.splits.len() {
             local.task_index = None;
+            local.cursor = None;
             return Ok(false);
         }
         local.task_index = Some(claimed);
@@ -339,12 +355,7 @@ fn bind_impl(
 
     let colls = read_required_collections(&fs, dir, is_snapshot)?;
     let target = resolve_collection(&colls, collection_arg)?;
-    let collection_id = target.collection_id.ok_or_else(|| {
-        Error::invalid_input(format!(
-            "collection {collection_arg} has no collection id in the meta; segment data \
-             cannot be attributed (backup too old for milvus_backup_scan)"
-        ))
-    })?;
+    let split_source = SplitSource::from_collection(is_snapshot, collection_arg, target)?;
 
     let fields =
         schema::parse_fields(target.schema.as_ref().and_then(|schema| schema.fields.as_deref()))?;
@@ -379,16 +390,6 @@ fn bind_impl(
         });
     }
 
-    let splits = CollectionSplits::load(&fs, dir, is_snapshot, collection_arg, collection_id, target)?;
-
-    if apply_deletes && pk_field_id.is_none() && !splits.delta_sources.is_empty() {
-        return Err(Error::invalid_input(format!(
-            "collection {collection_arg} has delete logs but its schema has no primary \
-             key field; pass apply_deletes = false to read raw rows"
-        )));
-    }
-
-    bind_handle.set_cardinality(splits.estimated_rows as usize, true)?;
     bind_handle.set_order(OrderPreservation::None)?;
     for column in &columns {
         let logical = logical_type_for(context, &column.target)?;
@@ -397,25 +398,23 @@ fn bind_impl(
 
     Ok(BindData {
         columns,
-        splits: splits.segments,
-        estimated_rows: splits.estimated_rows,
+        split_source,
+        collection_arg: collection_arg.to_string(),
         apply_deletes,
-        delta_sources: splits.delta_sources,
         pk_field_id,
         dir: dir.to_string(),
     })
 }
 
-/// Build the tombstone map from every deltalog file, once per scan.
-fn build_tombstones(
-    context: &Context,
+/// Build a tombstone map from a set of backup-relative deltalog candidate lists.
+pub(super) fn load_tombstones(
+    fs: &FileSystem<'_>,
     dir: &str,
     delta_sources: &[Vec<String>],
-) -> Result<Arc<Tombstones>> {
-    let fs = FileSystem::new(context)?;
+) -> Result<Tombstones> {
     let mut tombstones = Tombstones::default();
     for candidates in delta_sources {
-        let (path, file) = open_first_candidate(&fs, dir, candidates)?;
+        let (path, file) = open_first_candidate(fs, dir, candidates)?;
         let view = FileView::from_file(file)?;
         let entries = Tombstones::read_file(&view).map_err(|error| {
             Error::invalid_input(format!("failed to read delta log {path}: {error}"))
@@ -424,26 +423,7 @@ fn build_tombstones(
             tombstones.record(pk, ts);
         }
     }
-    Ok(Arc::new(tombstones))
-}
-
-/// Named boolean option; absent or NULL falls back to the default.
-fn optional_bool(
-    arguments: &BindArguments<'_>,
-    index: usize,
-    name: &str,
-    default: bool,
-) -> Result<bool> {
-    if index >= arguments.len()? {
-        return Ok(default);
-    }
-    let argument = arguments.arg(index)?;
-    let Some(value) = argument.value()? else {
-        return Ok(default);
-    };
-    value.get::<bool>()?.ok_or_else(|| {
-        Error::invalid_input(format!("{name} must not be NULL"))
-    })
+    Ok(tombstones)
 }
 
 // --- registration -----------------------------------------------------------

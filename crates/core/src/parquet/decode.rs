@@ -235,6 +235,10 @@ impl ChunkReader {
         })
     }
 
+    pub(crate) fn leaf(&self) -> &SchemaLeaf {
+        &self.leaf
+    }
+
     pub(crate) fn next_page(&mut self) -> Result<Option<Page>> {
         if self.emitted >= self.meta.num_values {
             return Ok(None);

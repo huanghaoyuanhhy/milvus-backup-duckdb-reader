@@ -98,6 +98,13 @@ SELECT id, small::BIGINT, arr::VARCHAR, len(struct_extract(sparse, 'indices'))::
 2	NULL	[]	0	NULL	NULL	4	1
 3	9	[3]	1	1	1.0	4	0
 
+# Projecting only an absent column (scan_v2 has no RowID field 0 or delete logs)
+# still emits the segment's 4 NULL rows rather than terminating at 0 rows.
+query II
+SELECT count(*), count(__row_id) FROM milvus_backup_scan('test/fixtures/scan', 'scan_v2', 'metrics', include_system = true);
+----
+4	0
+
 # -- two-argument overload: the path is the backup directory itself -----------
 
 # Same rows as the three-key form; tombstones applied by default too.

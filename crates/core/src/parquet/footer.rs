@@ -121,8 +121,6 @@ pub(crate) struct ColumnChunkMeta {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RowGroupMeta {
-    /// From the footer; row counts are also derived from decoded pages.
-    #[allow(dead_code)]
     pub(crate) num_rows: u64,
     /// One entry per schema leaf, same order.
     pub(crate) columns: Vec<ColumnChunkMeta>,
