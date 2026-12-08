@@ -1,20 +1,21 @@
-//! Per-segment lockstep cursor: resolves which insert files serve each field,
-//! advances all projected columns (plus hidden pk/timestamp filter cursors) in
-//! lockstep, and applies tombstone filtering.
+//! Per-segment lockstep cursor: takes an already-attributed [`ResolvedSegment`],
+//! lazily loads segment-local deltalog tombstones, streams Parquet pages into
+//! columnar [`ColumnBatch`]es, filters tombstones without per-row allocations,
+//! and writes surviving batches directly into DuckDB's `DataChunk`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
-use duckdb_neo::{Error, Result, file::FileSystem};
+use duckdb_neo::{Error, Result, data_chunk::DataChunk, file::FileSystem};
 
-use crate::binlog::{self, BinlogKind};
-use crate::io::{FileView, open_first_candidate};
 use crate::meta::SegmentSplit;
-use crate::parquet::{self, ChunkReader};
+use crate::parquet::{self, ChunkReader, Values};
 use crate::schema::{self, TargetKind};
-use crate::tombstone::{Pk, Tombstones};
+use crate::segment::{FieldChunk, ResolvedSegment};
+use crate::tombstone::Tombstones;
 
-use super::decode::{Cell, cells_from_data};
-use super::{ColumnSource, OutputColumn};
+use super::decode::{ColumnBatch, FlatBatch, ListBatch, SparseBatch, bytes_slice};
+use super::sink::{RowSelection, write_all_null, write_column_batch};
+use super::{ColumnSource, OutputColumn, load_tombstones};
 
 /// Per-segment execution state: one cursor per declared column (`AllNull` for
 /// fields without files or unprojected columns), plus pk/timestamp cursors when
@@ -23,11 +24,21 @@ use super::{ColumnSource, OutputColumn};
 pub(super) struct TaskCursor {
     segment_id: i64,
     columns: Vec<ColumnCursor>,
+    /// Remaining rows to emit when every active cursor in `columns` is
+    /// `AllNull` (e.g. projecting a schema-evolved field absent from an older
+    /// segment with no delete filtering).
+    null_only_remaining: usize,
     /// Indices into `columns` of the (pk, ts) filter cursors.
     filter: Option<(usize, usize)>,
+    /// Tombstones belonging strictly to this segment, loaded lazily when the
+    /// worker claims the split and dropped once the split finishes.
+    local_tombstones: Option<Tombstones>,
+    /// Reusable selection buffer of surviving relative row offsets.
+    selection_buf: Vec<usize>,
 }
 
 impl TaskCursor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         fs: &FileSystem<'_>,
         dir: &str,
@@ -35,120 +46,67 @@ impl TaskCursor {
         pk_field_id: Option<i64>,
         split: &SegmentSplit,
         projected: &[usize],
-        filtering: bool,
+        apply_deletes: bool,
+        global_tombstones: Option<&Tombstones>,
     ) -> Result<Self> {
-        // Open every insert-log file once and discover which fields it actually
-        // serves. The meta's fieldID cannot be trusted for this: Milvus 2.6
-        // column-group logs store the group id (or nothing) there, while the
-        // authoritative mapping lives in the parquet field-id annotations.
-        let mut resolved: Vec<ResolvedFile> = Vec::new();
-        for file in &split.files {
-            let (path, file_handle) = open_first_candidate(fs, dir, &file.candidates)?;
-            let view = FileView::from_file(file_handle)?;
-            let mut leaf_by_field: Option<HashMap<i64, usize>> = None;
-            let fields = match binlog::sniff(&view)? {
-                BinlogKind::Envelope => {
-                    let envelope = binlog::parse_envelope(&view)?.field_id;
-                    if let Some(declared) = file.declared
-                        && declared != envelope
-                    {
-                        return Err(Error::invalid_input(format!(
-                            "binlog {path} carries field {envelope} but the meta assigns it to \
-                             field {declared}"
-                        )));
-                    }
-                    UnattributedFields::Single(envelope)
-                }
-                BinlogKind::BareParquet => {
-                    let meta = parquet::read_footer(&view)?;
-                    let ids: Vec<i64> =
-                        meta.leaves.iter().filter_map(|leaf| leaf.field_id).collect();
-                    if ids.is_empty() {
-                        // No thrift field-id annotations: milvus-storage packed
-                        // files record the mapping in footer key-value metadata
-                        // (one group per leaf column), older bare-parquet writers
-                        // leave only the meta-declared field.
-                        let kv_ids = parquet::group_field_ids(&meta.key_value, meta.leaves.len());
-                        if let Some(kv_ids) = kv_ids {
-                            leaf_by_field = Some(
-                                kv_ids
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(leaf, field)| (*field, leaf))
-                                    .collect(),
-                            );
-                            UnattributedFields::Bare(kv_ids)
-                        } else {
-                            match file.declared {
-                                Some(declared) => UnattributedFields::Single(declared),
-                                None => UnattributedFields::Bare(Vec::new()),
-                            }
-                        }
-                    } else {
-                        UnattributedFields::Bare(ids)
-                    }
-                }
-            };
-            resolved.push(ResolvedFile {
-                view,
-                fields,
-                leaf_by_field,
-                path,
-            });
-        }
+        let local_tombstones = if apply_deletes && !split.delta_sources.is_empty() {
+            let loaded = load_tombstones(fs, dir, &split.delta_sources)?;
+            (!loaded.is_empty()).then_some(loaded)
+        } else {
+            None
+        };
+        let filtering = apply_deletes
+            && (global_tombstones.is_some_and(|t| !t.is_empty()) || local_tombstones.is_some());
 
-        let mut columns: Vec<ColumnCursor> = Vec::new();
+        let resolved = ResolvedSegment::open(fs, dir, &split.files)?;
+
+        let mut columns: Vec<ColumnCursor> = Vec::with_capacity(declared_columns.len() + 2);
         let mut filter: Option<(usize, usize)> = None;
 
         for (bind_index, column) in declared_columns.iter().enumerate() {
-            let needed = projected.contains(&bind_index);
-            if !needed {
+            if !projected.contains(&bind_index) {
                 columns.push(ColumnCursor::AllNull);
                 continue;
             }
-            columns.push(build_column_cursor(&resolved, column)?);
+            columns.push(build_column_cursor(&resolved, column));
         }
+
         if filtering {
             let pk_field_id = pk_field_id.ok_or_else(|| {
                 Error::api_error("delete filtering without a primary key field")
             })?;
-            let mut pk_column = OutputColumn {
+            let pk_field = declared_columns
+                .iter()
+                .find_map(|column| match &column.source {
+                    ColumnSource::Field(field) if field.field_id == pk_field_id => {
+                        Some(field.clone())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "segment {}: primary key field {pk_field_id} is not in the schema",
+                        split.segment_id
+                    ))
+                })?;
+            let pk_column = OutputColumn {
                 name: format!("pk:{pk_field_id}"),
-                source: ColumnSource::Field(
-                    declared_columns
-                        .iter()
-                        .find_map(|column| match &column.source {
-                            ColumnSource::Field(field) if field.field_id == pk_field_id => {
-                                Some(field.clone())
-                            }
-                            _ => None,
-                        })
-                        .ok_or_else(|| {
-                            Error::invalid_input(format!(
-                                "segment {}: primary key field {pk_field_id} is not in the schema",
-                                split.segment_id
-                            ))
-                        })?,
-                ),
-                target: TargetKind::BigInt,
+                target: schema::target_kind(&pk_field)?,
+                source: ColumnSource::Field(pk_field),
             };
-            // The pk target must match the field's actual type (Int64 or VarChar).
-            if let ColumnSource::Field(field) = &pk_column.source {
-                pk_column.target = schema::target_kind(field)?;
-            }
             let ts_column = OutputColumn {
                 name: "__timestamp".to_string(),
                 source: ColumnSource::Timestamp,
                 target: TargetKind::BigInt,
             };
-            let pk_cursor = build_column_cursor(&resolved, &pk_column)?;
+            let pk_cursor = build_column_cursor(&resolved, &pk_column);
             if matches!(pk_cursor, ColumnCursor::AllNull) {
                 return Err(Error::invalid_input(format!(
                     "segment {}: primary key field {pk_field_id} has no binlog file",
                     split.segment_id
                 )));
             }
-            let ts_cursor = build_column_cursor(&resolved, &ts_column)?;
+            let ts_cursor = build_column_cursor(&resolved, &ts_column);
             if matches!(ts_cursor, ColumnCursor::AllNull) {
                 return Err(Error::invalid_input(format!(
                     "segment {}: has delete logs to apply but no timestamp log (field 1)",
@@ -160,339 +118,342 @@ impl TaskCursor {
             columns.push(ts_cursor);
         }
 
+        let has_field_cursor = columns
+            .iter()
+            .any(|cursor| matches!(cursor, ColumnCursor::Field(_)));
+        let null_only_remaining = if has_field_cursor {
+            0
+        } else {
+            resolved.num_rows()
+        };
+
         Ok(TaskCursor {
             segment_id: split.segment_id,
             columns,
+            null_only_remaining,
             filter,
+            local_tombstones,
+            selection_buf: Vec::new(),
         })
     }
 
-    /// Pull up to `max_rows` surviving rows in lockstep across every projected
-    /// column, returning `(row_count, cells_per_projected_column)`.
-    pub(super) fn next_chunk(
+    /// Fill `output` with up to `max_rows` surviving rows written directly from
+    /// each column's current [`ColumnBatch`]. Returns `0` only when the entire
+    /// segment split is exhausted.
+    pub(super) fn fill_chunk(
         &mut self,
+        declared_columns: &[OutputColumn],
         projection: &[usize],
-        tombstones: Option<&Tombstones>,
+        global_tombstones: Option<&Tombstones>,
+        output: &mut DataChunk<'_>,
         max_rows: usize,
-    ) -> Result<(usize, Vec<Vec<Option<Cell>>>)> {
-        let mut col_cells: Vec<Vec<Option<Cell>>> = vec![Vec::new(); projection.len()];
-        let mut rows = 0usize;
-        loop {
-            if rows == max_rows {
-                break;
+    ) -> Result<usize> {
+        if self.null_only_remaining > 0 {
+            let out_rows = self.null_only_remaining.min(max_rows);
+            for (out_index, &bind_index) in projection.iter().enumerate() {
+                write_all_null(output, out_index, &declared_columns[bind_index].target, out_rows)?;
             }
+            self.null_only_remaining -= out_rows;
+            return Ok(out_rows);
+        }
+
+        loop {
+            let mut min_rem: Option<usize> = None;
             let mut any_row = false;
+            let mut exhausted_field: Option<String> = None;
+
             for column in &mut self.columns {
-                if column.has_row()? {
-                    any_row = true;
+                if let ColumnCursor::Field(field) = column {
+                    field.ensure_loaded()?;
+                    let rem = field.remaining();
+                    if rem > 0 {
+                        any_row = true;
+                        min_rem = Some(match min_rem {
+                            Some(current) => current.min(rem),
+                            None => rem,
+                        });
+                    } else if exhausted_field.is_none() {
+                        exhausted_field = Some(field.field_name.clone());
+                    }
                 }
             }
+
             if !any_row {
-                break;
+                return Ok(0);
             }
             // Cross-field alignment: every field-backed cursor must move in
             // lockstep; a cursor that ran dry while others still have rows means
             // a corrupt segment.
-            for column in &mut self.columns {
-                if let ColumnCursor::Field(field) = column
-                    && !field.has_row()
-                {
-                    return Err(Error::invalid_input(format!(
-                        "segment {}: row count mismatch between field logs ({} ran out \
-                         while other fields still have rows)",
-                        self.segment_id, field.field_name
-                    )));
-                }
+            if let Some(field_name) = exhausted_field {
+                return Err(Error::invalid_input(format!(
+                    "segment {}: row count mismatch between field logs ({field_name} ran out \
+                     while other fields still have rows)",
+                    self.segment_id
+                )));
             }
 
-            // Delete filtering.
-            if let Some((pk_index, ts_index)) = self.filter {
-                let Some(tombstones) = tombstones else {
-                    return Err(Error::api_error("filter active without tombstones"));
-                };
-                let (pk_cell, ts_cell) = match (
-                    self.columns[pk_index].peek(),
-                    self.columns[ts_index].peek(),
-                ) {
-                    (Some(pk), Some(ts)) => (pk, ts),
-                    _ => {
-                        return Err(Error::invalid_input(format!(
-                            "segment {}: pk/timestamp logs ended before data rows",
-                            self.segment_id
-                        )))
+            let step = min_rem.expect("any_row implies min_rem").min(max_rows);
+
+            // Evaluate delete filtering across the `step` rows in lockstep.
+            let use_offsets = if let Some((pk_index, ts_index)) = self.filter {
+                let pk_batch = expect_flat_filter(&self.columns[pk_index], self.segment_id, "primary key")?;
+                let ts_batch = expect_flat_filter(&self.columns[ts_index], self.segment_id, "timestamp")?;
+                self.selection_buf.clear();
+                for offset in 0..step {
+                    if !row_is_deleted(
+                        pk_batch,
+                        ts_batch,
+                        offset,
+                        global_tombstones,
+                        self.local_tombstones.as_ref(),
+                    ) {
+                        self.selection_buf.push(offset);
                     }
-                };
-                if tombstone_kills(tombstones, pk_cell, ts_cell) {
+                }
+                if self.selection_buf.is_empty() {
                     for column in &mut self.columns {
-                        column.advance();
+                        column.advance(step);
                     }
                     continue;
                 }
+                self.selection_buf.len() < step
+            } else {
+                false
+            };
+
+            let selection = if use_offsets {
+                RowSelection::Offsets(&self.selection_buf)
+            } else {
+                RowSelection::Range(step)
+            };
+            let out_rows = selection.len();
+
+            for (out_index, &bind_index) in projection.iter().enumerate() {
+                let target = &declared_columns[bind_index].target;
+                match &self.columns[bind_index] {
+                    ColumnCursor::AllNull => {
+                        write_all_null(output, out_index, target, out_rows)?;
+                    }
+                    ColumnCursor::Field(field) => {
+                        let batch = field
+                            .batch
+                            .as_ref()
+                            .expect("non-empty field cursor holds a batch");
+                        write_column_batch(
+                            output,
+                            out_index,
+                            target,
+                            &field.field_name,
+                            batch,
+                            selection,
+                        )?;
+                    }
+                }
             }
 
-            // Collect surviving row cells per projected column so nested LIST/STRUCT
-            // vectors can size their children once and write through a single writer.
-            for (out_index, bind_index) in projection.iter().enumerate() {
-                col_cells[out_index].push(self.columns[*bind_index].peek().cloned());
-            }
             for column in &mut self.columns {
-                column.advance();
+                column.advance(step);
             }
-            rows += 1;
+            return Ok(out_rows);
         }
-        Ok((rows, col_cells))
+    }
+}
+
+fn expect_flat_filter<'a>(
+    column: &'a ColumnCursor,
+    segment_id: i64,
+    label: &str,
+) -> Result<&'a FlatBatch> {
+    match column {
+        ColumnCursor::Field(field) => match field.batch.as_ref() {
+            Some(ColumnBatch::Flat(flat)) => Ok(flat),
+            _ => Err(Error::invalid_input(format!(
+                "segment {segment_id}: {label} column is not a flat batch"
+            ))),
+        },
+        ColumnCursor::AllNull => Err(Error::invalid_input(format!(
+            "segment {segment_id}: pk/timestamp logs ended before data rows"
+        ))),
+    }
+}
+
+/// Check whether row `offset` (relative to `pk_batch.pos` / `ts_batch.pos`) is
+/// killed by either the collection-wide L0 tombstones or the segment-local
+/// tombstones, borrowing `&str` directly from the Parquet page without
+/// allocating.
+#[inline]
+fn row_is_deleted(
+    pk_batch: &FlatBatch,
+    ts_batch: &FlatBatch,
+    offset: usize,
+    global: Option<&Tombstones>,
+    local: Option<&Tombstones>,
+) -> bool {
+    let Some(ts_val_idx) = ts_batch.value_index(ts_batch.pos + offset) else {
+        return false;
+    };
+    let Values::Int64(ts_values) = &ts_batch.values else {
+        return false;
+    };
+    let Some(&insert_ts_raw) = ts_values.get(ts_val_idx) else {
+        return false;
+    };
+    let insert_ts = insert_ts_raw as u64;
+
+    let Some(pk_val_idx) = pk_batch.value_index(pk_batch.pos + offset) else {
+        return false;
+    };
+    match &pk_batch.values {
+        Values::Int64(ids) => {
+            let Some(&id) = ids.get(pk_val_idx) else {
+                return false;
+            };
+            global.is_some_and(|t| t.is_deleted_int(id, insert_ts))
+                || local.is_some_and(|t| t.is_deleted_int(id, insert_ts))
+        }
+        Values::Bytes { .. } => {
+            let Ok(bytes) = bytes_slice(&pk_batch.values, pk_val_idx, "pk") else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return false;
+            };
+            global.is_some_and(|t| t.is_deleted_str(text, insert_ts))
+                || local.is_some_and(|t| t.is_deleted_str(text, insert_ts))
+        }
+        _ => false,
     }
 }
 
 enum ColumnCursor {
-    /// The field has no binlog in this segment (schema evolution): every row
-    /// is NULL. Never drives row termination.
+    /// The field has no binlog in this segment (schema evolution) or is
+    /// unprojected: every row is NULL.
     AllNull,
-    Field(FieldCursor),
+    Field(Box<FieldCursor>),
 }
 
 impl ColumnCursor {
-    fn has_row(&mut self) -> Result<bool> {
-        match self {
-            ColumnCursor::AllNull => Ok(false),
-            ColumnCursor::Field(cursor) => {
-                cursor.ensure_loaded()?;
-                Ok(cursor.has_row())
-            }
-        }
-    }
-
-    fn peek(&self) -> Option<&Cell> {
-        match self {
-            ColumnCursor::AllNull => None,
-            ColumnCursor::Field(cursor) => cursor.cells.front(),
-        }
-    }
-
-    fn advance(&mut self) {
+    #[inline]
+    fn advance(&mut self, n: usize) {
         if let ColumnCursor::Field(cursor) = self {
-            cursor.cells.pop_front();
+            cursor.advance(n);
         }
     }
 }
 
-/// One insert-log file opened and resolved at task-cursor build time, so
-/// every field cursor can pick up its share without reopening the file.
-struct ResolvedFile {
-    view: FileView,
-    /// v1 envelope: the single field the file carries. Bare parquet: every
-    /// field id found in the footer; when the footer carries no ids, the
-    /// milvus-storage `group_field_id_list` footer entry, or failing both the
-    /// meta-declared field.
-    fields: UnattributedFields,
-    /// For bare parquet attributed through footer key-value metadata: leaf
-    /// column index per field id. Footer annotations make this unnecessary
-    /// (process_view re-derives the leaf from the annotation), and envelopes
-    /// carry a single payload leaf.
-    leaf_by_field: Option<HashMap<i64, usize>>,
-    path: String,
-}
-
-#[derive(Debug)]
-enum UnattributedFields {
-    Single(i64),
-    Bare(Vec<i64>),
-}
-
-/// One already-opened insert-log file (resolved once per task, shared by the
-/// field cursors that it serves).
-struct FileSource {
-    view: FileView,
-    path: String,
-    /// Leaf column fixed by key-value attribution; `None` lets `process_view`
-    /// match the footer annotations.
-    forced_leaf: Option<usize>,
-}
-
-struct FieldCursor {
-    field_id: i64,
+pub(super) struct FieldCursor {
     field_name: String,
     target: TargetKind,
-    /// Milvus TEXT fields in milvus-storage packed files carry a 1-byte LOB
-    /// flag before every value (inline payload or a Vortex-file reference).
     text_lob: bool,
-    /// Remaining files of this field, in meta order.
-    files: VecDeque<FileSource>,
-    /// Remaining (view, leaf, chunk) triples of the current unit.
-    chunks: VecDeque<(FileView, parquet::SchemaLeaf, parquet::ColumnChunkMeta)>,
-    cells: VecDeque<Cell>,
+    chunks: VecDeque<FieldChunk>,
+    reader: Option<ChunkReader>,
+    batch: Option<ColumnBatch>,
     exhausted: bool,
 }
 
 impl FieldCursor {
-    fn has_row(&self) -> bool {
-        !self.cells.is_empty()
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.batch.as_ref().map_or(0, ColumnBatch::remaining)
     }
 
-    /// Decode the next available chunk of rows into `cells`.
-    fn ensure_loaded(&mut self) -> Result<()> {
-        while self.cells.is_empty() && !self.exhausted {
-            if self.chunks.is_empty() {
-                self.open_next_file()?;
+    #[inline]
+    fn advance(&mut self, n: usize) {
+        if let Some(batch) = self.batch.as_mut() {
+            batch.advance(n);
+            if batch.remaining() == 0 {
+                self.batch = None;
             }
-            while self.cells.is_empty() {
-                let Some((view, leaf, chunk)) = self.chunks.pop_front() else {
-                    break;
-                };
-                let mut reader = ChunkReader::open(view, leaf.clone(), chunk)
-                    .map_err(|error| field_error(&self.field_name, error))?;
+        }
+    }
+
+    /// Ensure `self.batch` holds at least one unread row, streaming the next
+    /// Parquet page (for flat/sparse columns) or column chunk (for LIST columns).
+    fn ensure_loaded(&mut self) -> Result<()> {
+        let is_list = matches!(self.target, TargetKind::List(_));
+        let is_sparse = matches!(self.target, TargetKind::SparseStruct);
+
+        while self.remaining() == 0 && !self.exhausted {
+            self.batch = None;
+
+            if !is_list && let Some(reader) = self.reader.as_mut() {
+                match reader
+                    .next_page()
+                    .map_err(|error| field_error(&self.field_name, error))?
+                {
+                    Some(page) => {
+                        let max_def = reader.leaf().max_def;
+                        let decoded = if is_sparse {
+                            ColumnBatch::Sparse(
+                                SparseBatch::from_page(page, max_def, &self.field_name)
+                                    .map_err(|error| field_error(&self.field_name, error))?,
+                            )
+                        } else {
+                            ColumnBatch::Flat(
+                                FlatBatch::from_page(page, max_def, self.text_lob)
+                                    .map_err(|error| field_error(&self.field_name, error))?,
+                            )
+                        };
+                        if decoded.remaining() > 0 {
+                            self.batch = Some(decoded);
+                        }
+                        continue;
+                    }
+                    None => {
+                        self.reader = None;
+                    }
+                }
+            }
+
+            let Some(chunk) = self.chunks.pop_front() else {
+                self.exhausted = true;
+                break;
+            };
+
+            let mut reader = ChunkReader::open(chunk.view, chunk.leaf.clone(), chunk.meta)
+                .map_err(|error| field_error(&self.field_name, error))?;
+            if is_list {
+                // LIST columns may span DataPage v1 boundaries within a row
+                // group, so assemble per row-group chunk rather than per page.
                 let data = parquet::read_chunk(&mut reader)
                     .map_err(|error| field_error(&self.field_name, error))?;
-                self.cells.extend(cells_from_data(
-                    &data,
-                    &leaf,
-                    &self.target,
-                    &self.field_name,
-                    self.text_lob,
-                )?);
-            }
-            if self.cells.is_empty() && self.chunks.is_empty() && self.files.is_empty() {
-                self.exhausted = true;
+                let list =
+                    ListBatch::from_column_data(data, &chunk.leaf, &self.field_name, self.text_lob)?;
+                if list.remaining() > 0 {
+                    self.batch = Some(ColumnBatch::List(list));
+                }
+            } else {
+                self.reader = Some(reader);
             }
         }
         Ok(())
-    }
-
-    fn open_next_file(&mut self) -> Result<()> {
-        while let Some(source) = self.files.pop_front() {
-            if self.process_view(source.view, source.forced_leaf, &source.path)? {
-                return Ok(());
-            }
-        }
-        Ok(())
-    }
-
-    /// Queue the chunks of `view` that serve this cursor's field. The file's
-    /// served fields were resolved at task-cursor build time; this only
-    /// double-checks the envelope case, where the descriptor is authoritative.
-    fn process_view(
-        &mut self,
-        view: FileView,
-        forced_leaf: Option<usize>,
-        _path: &str,
-    ) -> Result<bool> {
-        match binlog::sniff(&view)? {
-            BinlogKind::Envelope => {
-                let envelope = binlog::parse_envelope(&view)?;
-                if envelope.field_id != self.field_id {
-                    return Ok(false);
-                }
-                for index in 0..envelope.events.len() {
-                    let payload = envelope.event_payload(&view, index)?;
-                    let meta = parquet::read_footer(&payload)?;
-                    for group in &meta.row_groups {
-                        self.chunks.push_back((
-                            payload.clone(),
-                            meta.leaves[0].clone(),
-                            group.columns[0].clone(),
-                        ));
-                    }
-                }
-                Ok(!self.chunks.is_empty())
-            }
-            BinlogKind::BareParquet => {
-                let meta = parquet::read_footer(&view)?;
-                let leaf_index = match forced_leaf {
-                    Some(index) => {
-                        if index >= meta.leaves.len() {
-                            return Err(Error::invalid_input(format!(
-                                "key-value field attribution points at leaf {index} but the \
-                                 file has {} leaves",
-                                meta.leaves.len()
-                            )));
-                        }
-                        Some(index)
-                    }
-                    None => meta
-                        .leaves
-                        .iter()
-                        .position(|leaf| leaf.field_id == Some(self.field_id)),
-                };
-                let Some(leaf_index) = leaf_index else {
-                    // Storage-v2 column groups: a field lives in exactly one
-                    // group file; absence here is normal.
-                    return Ok(false);
-                };
-                for group in &meta.row_groups {
-                    self.chunks.push_back((
-                        view.clone(),
-                        meta.leaves[leaf_index].clone(),
-                        group.columns[leaf_index].clone(),
-                    ));
-                }
-                Ok(true)
-            }
-        }
     }
 }
 
-fn build_column_cursor(
-    resolved: &[ResolvedFile],
-    column: &OutputColumn,
-) -> Result<ColumnCursor> {
+fn build_column_cursor(resolved: &ResolvedSegment, column: &OutputColumn) -> ColumnCursor {
     let field_id = column.source.field_id();
-    // Files whose discovered contents serve this field, in meta order. Empty
-    // => the field has no data in this segment (schema evolution): every row
-    // is NULL.
-    let mut files: VecDeque<FileSource> = VecDeque::new();
-    for file in resolved {
-        let serves = match &file.fields {
-            UnattributedFields::Single(single) => *single == field_id,
-            UnattributedFields::Bare(fields) => fields.contains(&field_id),
-        };
-        if serves {
-            files.push_back(FileSource {
-                view: file.view.clone(),
-                path: file.path.clone(),
-                forced_leaf: file
-                    .leaf_by_field
-                    .as_ref()
-                    .and_then(|map| map.get(&field_id))
-                    .copied(),
-            });
-        }
-    }
-    if files.is_empty() {
-        return Ok(ColumnCursor::AllNull);
-    }
+    let Some(chunks) = resolved.chunks_for(field_id) else {
+        return ColumnCursor::AllNull;
+    };
     let field_name = match &column.source {
         ColumnSource::Field(field) => field.name.clone(),
         ColumnSource::RowId => "__row_id".to_string(),
         ColumnSource::Timestamp => "__timestamp".to_string(),
     };
-    Ok(ColumnCursor::Field(FieldCursor {
-        field_id,
+    let text_lob =
+        matches!(&column.source, ColumnSource::Field(field) if field.data_type == schema::T_TEXT);
+
+    ColumnCursor::Field(Box::new(FieldCursor {
         field_name,
         target: column.target.clone(),
-        text_lob: matches!(&column.source, ColumnSource::Field(field) if field.data_type == schema::T_TEXT),
-        files,
-        chunks: VecDeque::new(),
-        cells: VecDeque::new(),
+        text_lob,
+        chunks,
+        reader: None,
+        batch: None,
         exhausted: false,
     }))
 }
 
 fn field_error(field_name: &str, error: duckdb_neo::Error) -> Error {
     Error::invalid_input(format!("segment field {field_name}: {error}"))
-}
-
-fn tombstone_kills(tombstones: &Tombstones, pk_cell: &Cell, ts_cell: &Cell) -> bool {
-    let pk = match pk_cell {
-        Cell::Int(value) => Pk::Int(*value),
-        Cell::Bytes(bytes) => match std::str::from_utf8(bytes) {
-            Ok(text) => Pk::Str(text.to_string()),
-            Err(_) => return false, // non-UTF8 pk cannot match a string tombstone
-        },
-        _ => return false,
-    };
-    let insert_ts = match ts_cell {
-        Cell::Int(value) => *value as u64,
-        _ => return false,
-    };
-    tombstones.is_deleted(&pk, insert_ts)
 }

@@ -1,6 +1,14 @@
 //! `milvus_backup_collections(root_path, backup_name)` and
 //! `milvus_backup_collections(path)` — one row per collection inside a single
 //! Milvus backup.
+//!
+//! Lifecycle alignment:
+//! * `bind`: reads only `backup_meta.json` and `collection_meta.json` to
+//!   validate the backup directory, set exact cardinality, and declare columns.
+//! * `init_global_state`: loads `partition_meta.json` + `segment_meta.json`
+//!   once for binlog backups (`EXPLAIN` / `DESCRIBE` skip level files).
+//! * `exec`: workers claim one collection at a time and resolve per-collection
+//!   stats (reading snapshot bundle metadata JSON concurrently across threads).
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,10 +29,9 @@ use duckdb_neo::{
 };
 
 use crate::meta::{
-    BackupMeta, CollectionMeta, CollectionStats, IndexMeta, LevelAttribution, backup_dir,
-    constant_string, normalize_root, read_backup_meta, read_required_collections,
+    CollectionMeta, CollectionStats, LevelAttribution, read_backup_meta, read_required_collections,
 };
-use crate::output::write_string_list;
+use crate::output::{backup_dir, constant_string, normalize_root, write_string_list};
 use crate::schema::{consistency_level_name, data_type_name};
 
 pub(crate) struct CollectionsFunction {
@@ -32,12 +39,37 @@ pub(crate) struct CollectionsFunction {
 }
 
 pub(crate) struct BindData {
+    dir: String,
     backup_name: Option<String>,
-    rows: Vec<CollectionRow>,
+    backup_timestamp: Option<u64>,
+    is_snapshot: bool,
+    colls: Vec<CollectionMeta>,
 }
 
 pub(crate) struct GlobalState {
     next_collection: AtomicUsize,
+    levels: Option<LevelAttribution>,
+}
+
+#[derive(AsDuckDB)]
+#[duckdb(writer)]
+struct IndexEntry {
+    index_name: Option<String>,
+    index_type: Option<String>,
+    field_name: Option<String>,
+}
+
+#[derive(AsDuckDB)]
+#[duckdb(writer)]
+struct FieldEntry {
+    name: Option<String>,
+    field_id: Option<i64>,
+    data_type: Option<String>,
+    is_primary_key: Option<bool>,
+    element_type: Option<String>,
+    dim: Option<i64>,
+    auto_id: Option<bool>,
+    is_dynamic: Option<bool>,
 }
 
 impl TableFunctionCallbacks for CollectionsFunction {
@@ -60,17 +92,24 @@ impl TableFunctionCallbacks for CollectionsFunction {
             let dir = backup_dir(&root, &backup_name)?;
             (dir, Some(backup_name))
         };
-        bind_backup_dir(context, &dir, provided_name, bind_handle)
+        bind_backup_dir(context, dir, provided_name, bind_handle)
     }
 
     fn init_global_state(
         &self,
-        _context: &Context,
-        _bind_data: &Self::BindData,
+        context: &Context,
+        bind_data: &Self::BindData,
         _column_data: InitColumnData<'_>,
     ) -> Result<Option<Self::GlobalState>> {
+        let levels = if bind_data.is_snapshot {
+            None
+        } else {
+            let fs = FileSystem::new(context)?;
+            Some(LevelAttribution::load(&fs, &bind_data.dir)?)
+        };
         Ok(Some(GlobalState {
             next_collection: AtomicUsize::new(0),
+            levels,
         }))
     }
 
@@ -81,29 +120,64 @@ impl TableFunctionCallbacks for CollectionsFunction {
         _global_state: Option<&Self::GlobalState>,
         _column_data: InitColumnData<'_>,
     ) -> Result<Option<NonZeroUsize>> {
-        Ok(NonZeroUsize::new(bind_data.rows.len()))
+        Ok(NonZeroUsize::new(bind_data.colls.len()))
     }
 
     fn exec(
         &self,
-        _context: &Context,
+        context: &Context,
         bind_data: &Self::BindData,
         _local_state: Option<&mut Self::LocalState>,
         global_state: Option<&Self::GlobalState>,
         output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
-        let claimed = global_state
-            .expect("global state is always created by init_global_state")
-            .next_collection
-            .fetch_add(1, Ordering::SeqCst);
+        let global = global_state.expect("global state is always created by init_global_state");
+        let claimed = global.next_collection.fetch_add(1, Ordering::SeqCst);
 
-        if claimed >= bind_data.rows.len() {
+        if claimed >= bind_data.colls.len() {
             output.get_vector_at_mut::<String>(0)?.set_size(0)?;
             return Ok(());
         }
 
-        let row = &bind_data.rows[claimed];
+        let coll = &bind_data.colls[claimed];
+        let stats = match &global.levels {
+            Some(levels) => levels.collection_stats(coll),
+            None => {
+                let fs = FileSystem::new(context)?;
+                CollectionStats::from_snapshot(&fs, &bind_data.dir, coll)
+            }
+        };
+        let backup_timestamp = coll.backup_timestamp.or(bind_data.backup_timestamp);
+        let consistency_level = coll.consistency_level.map(consistency_level_name);
+        let indexes: Option<Vec<IndexEntry>> = coll.index_infos.as_ref().map(|infos| {
+            infos
+                .iter()
+                .map(|info| IndexEntry {
+                    index_name: info.index_name.clone(),
+                    index_type: info.index_type.clone(),
+                    field_name: info.field_name.clone(),
+                })
+                .collect()
+        });
+        let fields: Option<Vec<FieldEntry>> = coll.schema.as_ref().map(|schema| {
+            schema
+                .fields
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|field| FieldEntry {
+                    name: field.name.clone(),
+                    field_id: field.field_id,
+                    data_type: field.data_type.map(data_type_name),
+                    is_primary_key: field.is_primary_key,
+                    element_type: field.element_type.map(data_type_name),
+                    dim: field.dim(),
+                    auto_id: field.auto_id,
+                    is_dynamic: field.is_dynamic,
+                })
+                .collect()
+        });
 
         macro_rules! write_column {
             ($index:expr, $ty:ty, $value:expr) => {{
@@ -112,21 +186,6 @@ impl TableFunctionCallbacks for CollectionsFunction {
                 vector.writer()?.set_option(0, $value)?;
             }};
         }
-
-        write_column!(0, String, bind_data.backup_name.as_deref());
-        write_column!(1, String, row.db_name.as_deref());
-        write_column!(2, String, row.collection_name.as_deref());
-        write_column!(3, i64, row.collection_id.as_ref());
-        write_column!(4, u64, row.backup_timestamp.as_ref());
-        write_column!(5, u64, row.backup_physical_timestamp.as_ref());
-        write_column!(6, i64, row.shards_num.as_ref());
-        write_column!(7, String, row.consistency_level.as_deref());
-        write_column!(8, i64, row.size_bytes.as_ref());
-        write_column!(9, i64, row.stats.partition_count.as_ref());
-        write_column!(10, i64, row.stats.segment_count.as_ref());
-        write_column!(11, i64, row.stats.num_rows_inserted.as_ref());
-        write_column!(12, bool, row.stats.has_delete_logs.as_ref());
-        write_column!(13, bool, row.has_index.as_ref());
 
         macro_rules! write_struct_list {
             ($index:expr, $ty:ty, $values:expr) => {{
@@ -147,10 +206,24 @@ impl TableFunctionCallbacks for CollectionsFunction {
             }};
         }
 
-        write_string_list(output, 14, row.aliases.as_deref())?;
-        write_string_list(output, 15, row.stats.partition_names.as_deref())?;
-        write_struct_list!(16, IndexMeta, row.indexes.as_deref());
-        write_struct_list!(17, FieldEntry, row.fields.as_deref());
+        write_column!(0, String, bind_data.backup_name.as_deref());
+        write_column!(1, String, coll.db_name.as_deref());
+        write_column!(2, String, coll.collection_name.as_deref());
+        write_column!(3, i64, coll.collection_id.as_ref());
+        write_column!(4, u64, backup_timestamp.as_ref());
+        write_column!(5, u64, coll.backup_physical_timestamp.as_ref());
+        write_column!(6, i64, coll.shards_num.as_ref());
+        write_column!(7, String, consistency_level.as_deref());
+        write_column!(8, i64, coll.size.as_ref());
+        write_column!(9, i64, stats.partition_count.as_ref());
+        write_column!(10, i64, stats.segment_count.as_ref());
+        write_column!(11, i64, stats.num_rows_inserted.as_ref());
+        write_column!(12, bool, stats.has_delete_logs.as_ref());
+        write_column!(13, bool, coll.has_index.as_ref());
+        write_string_list(output, 14, coll.aliases.as_deref())?;
+        write_string_list(output, 15, stats.partition_names.as_deref())?;
+        write_struct_list!(16, IndexEntry, indexes.as_deref());
+        write_struct_list!(17, FieldEntry, fields.as_deref());
 
         Ok(())
     }
@@ -158,30 +231,20 @@ impl TableFunctionCallbacks for CollectionsFunction {
 
 fn bind_backup_dir(
     context: &Context,
-    dir: &str,
+    dir: String,
     provided_name: Option<String>,
     bind_handle: BindFunctionHandle<'_>,
 ) -> Result<BindData> {
     let fs = FileSystem::new(context)?;
     let backup_meta = read_backup_meta(
         &fs,
-        dir,
+        &dir,
         Some("milvus_backup_collections(root_path, backup_name)"),
     )?;
     let is_snapshot = backup_meta.is_snapshot();
-    let colls = read_required_collections(&fs, dir, is_snapshot)?;
-    let levels = if is_snapshot {
-        None
-    } else {
-        Some(LevelAttribution::load(&fs, dir)?)
-    };
+    let colls = read_required_collections(&fs, &dir, is_snapshot)?;
 
-    let rows: Vec<CollectionRow> = colls
-        .into_iter()
-        .map(|coll| build_row(&fs, dir, &backup_meta, levels.as_ref(), coll))
-        .collect();
-
-    bind_handle.set_cardinality(rows.len(), true)?;
+    bind_handle.set_cardinality(colls.len(), true)?;
     bind_handle.set_order(OrderPreservation::None)?;
 
     bind_handle.add_result_column("backup_name", &String::logical_type(context)?)?;
@@ -200,90 +263,18 @@ fn bind_backup_dir(
     bind_handle.add_result_column("has_index", &bool::logical_type(context)?)?;
     bind_handle.add_result_column("aliases", &List::<String>::logical_type(context)?)?;
     bind_handle.add_result_column("partition_names", &List::<String>::logical_type(context)?)?;
-    bind_handle.add_result_column("indexes", &List::<IndexMeta>::logical_type(context)?)?;
+    bind_handle.add_result_column("indexes", &List::<IndexEntry>::logical_type(context)?)?;
     bind_handle.add_result_column("fields", &List::<FieldEntry>::logical_type(context)?)?;
 
     let backup_name = provided_name.or(backup_meta.name);
-    Ok(BindData { backup_name, rows })
-}
-
-struct CollectionRow {
-    db_name: Option<String>,
-    collection_name: Option<String>,
-    collection_id: Option<i64>,
-    backup_timestamp: Option<u64>,
-    backup_physical_timestamp: Option<u64>,
-    shards_num: Option<i64>,
-    consistency_level: Option<String>,
-    size_bytes: Option<i64>,
-    stats: CollectionStats,
-    has_index: Option<bool>,
-    aliases: Option<Vec<String>>,
-    indexes: Option<Vec<IndexMeta>>,
-    fields: Option<Vec<FieldEntry>>,
-}
-
-#[derive(AsDuckDB)]
-#[duckdb(writer)]
-struct FieldEntry {
-    name: Option<String>,
-    field_id: Option<i64>,
-    data_type: Option<String>,
-    is_primary_key: Option<bool>,
-    element_type: Option<String>,
-    dim: Option<i64>,
-    auto_id: Option<bool>,
-    is_dynamic: Option<bool>,
-}
-
-fn build_row(
-    fs: &FileSystem,
-    dir: &str,
-    backup_meta: &BackupMeta,
-    levels: Option<&LevelAttribution>,
-    coll: CollectionMeta,
-) -> CollectionRow {
-    let stats = match levels {
-        Some(levels) => levels.collection_stats(&coll),
-        None => CollectionStats::from_snapshot(fs, dir, &coll),
-    };
-    let backup_timestamp = coll.backup_timestamp.or(backup_meta.backup_timestamp);
-    let fields = coll.schema.map(|schema| {
-        schema
-            .fields
-            .unwrap_or_default()
-            .into_iter()
-            .map(|field| {
-                let dim = field.dim();
-                FieldEntry {
-                    name: field.name,
-                    field_id: field.field_id,
-                    data_type: field.data_type.map(data_type_name),
-                    is_primary_key: field.is_primary_key,
-                    element_type: field.element_type.map(data_type_name),
-                    dim,
-                    auto_id: field.auto_id,
-                    is_dynamic: field.is_dynamic,
-                }
-            })
-            .collect()
-    });
-
-    CollectionRow {
-        db_name: coll.db_name,
-        collection_name: coll.collection_name,
-        collection_id: coll.collection_id,
+    let backup_timestamp = backup_meta.backup_timestamp;
+    Ok(BindData {
+        dir,
+        backup_name,
         backup_timestamp,
-        backup_physical_timestamp: coll.backup_physical_timestamp,
-        shards_num: coll.shards_num,
-        consistency_level: coll.consistency_level.map(consistency_level_name),
-        size_bytes: coll.size,
-        stats,
-        has_index: coll.has_index,
-        aliases: coll.aliases,
-        indexes: coll.index_infos,
-        fields,
-    }
+        is_snapshot,
+        colls,
+    })
 }
 
 pub(crate) fn register(extension: &Extension) -> Result<()> {

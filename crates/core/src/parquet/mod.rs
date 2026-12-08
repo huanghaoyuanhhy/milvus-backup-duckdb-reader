@@ -19,5 +19,7 @@ mod thrift;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use decode::{ChunkReader, ColumnData, Values, read_chunk};
-pub(crate) use footer::{ColumnChunkMeta, PhysicalType, SchemaLeaf, group_field_ids, read_footer};
+pub(crate) use decode::{ChunkReader, ColumnData, Page, Values, read_chunk};
+pub(crate) use footer::{
+    ColumnChunkMeta, ParquetMeta, PhysicalType, SchemaLeaf, group_field_ids, read_footer,
+};

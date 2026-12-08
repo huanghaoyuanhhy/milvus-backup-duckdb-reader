@@ -24,10 +24,9 @@ use duckdb_neo::{
 };
 
 use crate::meta::{
-    BackupStats, CollectionMeta, LevelAttribution, constant_string, normalize_root,
-    read_backup_meta, read_collections,
+    BackupStats, CollectionMeta, LevelAttribution, read_backup_meta, read_collections,
 };
-use crate::output::write_string_list;
+use crate::output::{constant_string, normalize_root, write_string_list};
 
 pub(crate) struct BackupsFunction;
 

@@ -9,6 +9,7 @@ mod parquet;
 mod paths;
 mod scan;
 mod schema;
+mod segment;
 mod snapshot;
 mod tombstone;
 mod version;

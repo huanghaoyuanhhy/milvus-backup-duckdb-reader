@@ -41,8 +41,9 @@ Modules are arranged in a strict bottom-up DAG (L0 → L3) with no upward or cyc
 | **L3** | `version.rs` | `milvus_backup_version()` scalar function |
 | **L3** | `backups.rs` | `milvus_backups(root_path)` backup inventory table function (meta JSON only) |
 | **L3** | `collections.rs` | `milvus_backup_collections(...)` collection/schema table function (meta JSON only) |
-| **L3** | `scan/` (`mod.rs`, `cursor.rs`, `decode.rs`, `sink.rs`) | `milvus_backup_scan(...)` table function: DuckDB lifecycle & registration (`mod`), per-segment lockstep cursor & tombstone filtering (`cursor`), logical Parquet/LIST/LOB/sparse decoding (`decode`), and `DataChunk` vector writing (`sink`) |
-| **L3** | `output.rs` | Shared DuckDB `DataChunk` vector helpers used across table functions |
+| **L3** | `scan/` (`mod.rs`, `cursor.rs`, `decode.rs`, `sink.rs`) | `milvus_backup_scan(...)` table function: DuckDB lifecycle & registration (`mod`), per-segment lockstep cursor & tombstone filtering (`cursor`), logical Parquet/LIST/LOB/sparse batch decoding (`decode`), and pure `DataChunk` vector writing (`sink`) |
+| **L3** | `output.rs` | Shared DuckDB bind-argument helpers and `DataChunk` vector helpers used across table functions |
+| **L2** | `segment.rs` | Single-pass segment insert-file opening and 4-tier `field_id` attribution (`ResolvedSegment`) |
 | **L2** | `meta.rs` | Shared meta JSON models/readers (`backup_meta.json`, `collection_meta.json`, `partition_meta.json`, `segment_meta.json`, `full_meta.json`), unified backup/collection stats, and unified `CollectionSplits` discovery |
 | **L2** | `snapshot.rs` | Milvus 3.0 snapshot bundle walker (`bundle/exports/<uuid>/...`); depends only on `io` and `avro` |
 | **L2** | `paths.rs` | Reconstructing backup-relative binlog paths across writer generations (`group_id` layout differences and L0 partition `-1`) |

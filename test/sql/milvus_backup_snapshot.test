@@ -68,3 +68,11 @@ query I
 SELECT count(vec) FROM milvus_backup_scan('test/snap', 'snap30', 'demo') WHERE id = 7
 ----
 1
+
+# DESCRIBE binds strictly from collection_meta.json without reading segment manifests.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM milvus_backup_scan('test/snap', 'snap30', 'demo'))
+----
+id	BIGINT
+name	VARCHAR
+vec	FLOAT[8]

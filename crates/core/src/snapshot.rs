@@ -39,7 +39,7 @@ use crate::avro::{self, AvroValue};
 use crate::io::{parse_json, read_required};
 
 /// `CollectionBackupInfo.snapshot_backup` (milvus-backup `core/proto/backup.proto`).
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct SnapshotBackupInfo {
     /// Bundle metadata JSON, relative to the backup directory.
     metadata_path: Option<String>,
@@ -168,12 +168,16 @@ pub(crate) struct SnapshotFile {
 pub(crate) struct SnapshotSegment {
     pub(crate) segment_id: i64,
     pub(crate) files: Vec<SnapshotFile>,
+    /// Segment-local deltalog paths (relative to the backup directory).
+    pub(crate) delta_sources: Vec<String>,
 }
 
-/// The segment splits and delta log paths derived from a snapshot bundle.
+/// The segment splits and collection-level L0 delta log paths derived from a
+/// snapshot bundle.
 pub(crate) struct SnapshotSplits {
     pub(crate) segments: Vec<SnapshotSegment>,
-    pub(crate) delta_sources: Vec<String>,
+    /// Collection-level L0 (or insert-less) deltalog paths applied to all segments.
+    pub(crate) global_delta_sources: Vec<String>,
     pub(crate) estimated_rows: u64,
 }
 
@@ -252,7 +256,7 @@ pub(crate) fn collect_splits(
         .collect();
 
     let mut segments = Vec::new();
-    let mut delta_sources: Vec<String> = Vec::new();
+    let mut global_delta_sources: Vec<String> = Vec::new();
     let mut estimated_rows = 0u64;
 
     for manifest_path in &bundle.metadata.manifest_list {
@@ -265,22 +269,31 @@ pub(crate) fn collect_splits(
         let segment = SegmentManifest::extract(&record, &resolved_manifest)?;
 
         // Delta logs are datapb binlog-format files in every storage version.
+        let mut seg_deltas: Vec<String> = Vec::new();
         for field_log in &segment.deltalogs {
             for log_path in &field_log.log_paths {
                 let resolved = resolve_bundle_key(log_path)?;
-                if !delta_sources.iter().any(|existing| existing == &resolved) {
-                    delta_sources.push(resolved);
+                if !seg_deltas.iter().any(|existing| existing == &resolved) {
+                    seg_deltas.push(resolved);
                 }
             }
         }
 
         // Storage v3 drops insert binlogs from the manifest record; its data
         // lives behind the milvus-storage reference instead. L0 segments and
-        // v1/v2 segments without insert logs are delete-only tombstone
+        // v1/v2 segments without insert logs are collection-wide tombstone
         // sources.
         let is_v3 = segment.storage_version >= STORAGE_V3;
         let is_l0 = segment.segment_level == SEGMENT_LEVEL_L0;
         if is_l0 || (!is_v3 && segment.binlogs.is_empty()) {
+            for resolved in seg_deltas {
+                if !global_delta_sources
+                    .iter()
+                    .any(|existing| existing == &resolved)
+                {
+                    global_delta_sources.push(resolved);
+                }
+            }
             continue;
         }
 
@@ -313,13 +326,14 @@ pub(crate) fn collect_splits(
         segments.push(SnapshotSegment {
             segment_id: segment.segment_id,
             files,
+            delta_sources: seg_deltas,
         });
     }
 
     segments.sort_by_key(|segment| segment.segment_id);
     Ok(SnapshotSplits {
         segments,
-        delta_sources,
+        global_delta_sources,
         estimated_rows,
     })
 }
