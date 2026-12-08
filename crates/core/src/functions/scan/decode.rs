@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use duckdb_neo::{Error, Result};
 
-use crate::parquet::{ColumnData, Page, SchemaLeaf, Values};
+use crate::format::parquet::{ColumnData, Page, SchemaLeaf, Values};
 
 /// Columnar batch buffered inside a [`super::cursor::FieldCursor`].
 pub(super) enum ColumnBatch {
@@ -430,7 +430,7 @@ fn decode_text_lob_slice<'a>(bytes: &'a [u8], field_name: &str) -> Result<&'a [u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parquet::PhysicalType;
+    use crate::format::parquet::PhysicalType;
 
     fn dummy_leaf(list_group_optional: bool, max_def: u16) -> SchemaLeaf {
         SchemaLeaf {

@@ -18,10 +18,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use duckdb_neo::{Error, Result, file::FileSystem};
 
-use crate::binlog::{self, BinlogKind};
+use crate::format::binlog::{self, BinlogKind};
+use crate::format::parquet::{self, ColumnChunkMeta, SchemaLeaf};
 use crate::io::{FileView, open_first_candidate};
-use crate::meta::SegmentFile;
-use crate::parquet::{self, ColumnChunkMeta, SchemaLeaf};
+
+use super::meta::SegmentFile;
 
 /// One row-group column chunk ready to be streamed by [`parquet::ChunkReader`].
 #[derive(Clone)]

@@ -19,9 +19,10 @@ use std::collections::HashMap;
 use duckdb_neo::{Error, Result};
 use serde::Deserialize;
 
-use crate::binlog::{self, BinlogKind};
 use crate::io::FileView;
-use crate::parquet::{self, ChunkReader, ColumnData, PhysicalType, Values};
+
+use super::binlog::{self, BinlogKind};
+use super::parquet::{self, ChunkReader, ColumnData, PhysicalType, Values};
 
 /// A primary key value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

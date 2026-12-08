@@ -73,15 +73,15 @@ Notice there is **no `plan.rs`**: DuckDB owns query planning, while L2 (`meta` +
 
 ```mermaid
 flowchart TD
-    subgraph L3["L3: DuckDB Read Operators (Table / Scalar Functions)"]
-        Ver["version.rs"]
-        Bkp["backups.rs"]
-        Col["collections.rs"]
-        ScanMod["scan/mod.rs (bind + callbacks)"]
-        ScanCur["scan/cursor.rs (TaskCursor + lockstep)"]
-        ScanDec["scan/decode.rs (Dremel LIST + LOB + Sparse)"]
-        ScanSink["scan/sink.rs (DataChunk vector writers)"]
-        Out["output.rs (shared vector helpers)"]
+    subgraph L3["L3: functions/ — DuckDB Read Operators (Table / Scalar Functions)"]
+        Ver["functions/version.rs"]
+        Bkp["functions/backups.rs"]
+        Col["functions/collections.rs"]
+        ScanMod["functions/scan/mod.rs (bind + callbacks)"]
+        ScanCur["functions/scan/cursor.rs (TaskCursor + lockstep)"]
+        ScanDec["functions/scan/decode.rs (Dremel LIST + LOB + Sparse)"]
+        ScanSink["functions/scan/sink.rs (DataChunk vector writers)"]
+        Out["functions/output.rs (shared bind & vector helpers)"]
         ScanMod --> ScanCur
         ScanCur --> ScanDec
         ScanMod --> ScanSink
@@ -90,20 +90,22 @@ flowchart TD
         ScanSink --> Out
     end
 
-    subgraph L2["L2: Backup Metadata & Split Discovery"]
-        Meta["meta.rs (JSON models + unified stats & splits)"]
-        Snap["snapshot.rs (3.0 bundle & manifest walker)"]
-        Paths["paths.rs (source key -> backup path candidates)"]
-        Schema["schema.rs (Milvus schema & TargetKind)"]
+    subgraph L2["L2: backup/ — Backup Metadata, Splits & Segment Resolution"]
+        Meta["backup/meta.rs (JSON models + unified stats & splits)"]
+        Seg["backup/segment.rs (ResolvedSegment & 4-tier field_id)"]
+        Snap["backup/snapshot.rs (3.0 bundle & manifest walker)"]
+        Paths["backup/paths.rs (source key -> backup path candidates)"]
+        Schema["backup/schema.rs (Milvus schema & TargetKind)"]
         Meta --> Snap
         Meta --> Paths
+        Seg --> Meta
     end
 
-    subgraph L1["L1: Single-File Physical Decoders"]
-        Parquet["parquet/ (footer, thrift, rle, decode, codec)"]
-        Avro["avro.rs (OCF + raw binary reader)"]
-        Binlog["binlog.rs (v1 0xfffabc envelope & sniffer)"]
-        Tomb["tombstone.rs (3 deltalog shapes -> Pk/ts)"]
+    subgraph L1["L1: format/ — Single-File Physical Decoders"]
+        Parquet["format/parquet/ (footer, thrift, rle, decode, codec)"]
+        Avro["format/avro.rs (OCF + raw binary reader)"]
+        Binlog["format/binlog.rs (v1 0xfffabc envelope & sniffer)"]
+        Tomb["format/tombstone.rs (3 deltalog shapes -> Pk/ts)"]
         Tomb --> Binlog
         Tomb --> Parquet
     end
@@ -131,7 +133,7 @@ flowchart TD
 #### Why This Layering Eliminates Current Structural Smells
 - **Breaks `binlog → parquet` inversion**: Moving `BlockSource` and `FileView` from `parquet/mod.rs` into `io.rs` puts container framing (`binlog.rs`) and columnar decoding (`parquet/`) on equal footing above `io.rs`.
 - **Breaks `snapshot ↔ meta` and `snapshot → scan` cycles**: Moving generic `read_required` / `parse_json` helpers into `io.rs` and defining `SegmentSplit` / `SegmentFile` in L2 allows `snapshot.rs` to depend *only* on `io` + `avro`, with `meta.rs` calling `snapshot.rs` one-way.
-- **Splits the 1,873-line `scan.rs` monolith**: `scan/` becomes a directory matching the Read operator's internal pipeline (`mod.rs` lifecycle & registration, `cursor.rs` segment alignment, `decode.rs` logical decoding, `sink.rs` DuckDB vector writing), while keeping the top-level one-function-per-entry convention in `crates/core/src/`.
+- **Splits the 1,873-line `scan.rs` monolith**: `functions/scan/` becomes a directory matching the Read operator's internal pipeline (`mod.rs` lifecycle & registration, `cursor.rs` segment alignment, `decode.rs` logical decoding, `sink.rs` DuckDB vector writing), while keeping the one-function-per-entry convention under `crates/core/src/functions/`.
 
 ---
 
@@ -242,9 +244,9 @@ The hardest maintenance burden in this repository is preserving compatibility ac
 
 | 层级 | 模块 | 核心职责与依赖边界 |
 | --- | --- | --- |
-| **L3：DuckDB Read 算子层** | `version.rs`、`backups.rs`、`collections.rs`、`scan/{mod,cursor,decode,sink}.rs`、`output.rs` | 注册 DuckDB 函数并实现四阶段回调。`scan/` 按生命周期拆为入口注册（`mod`）、锁步游标（`cursor`）、逻辑解码（`decode`）、向量写入（`sink`）；共用 `output.rs` 写入辅助 |
-| **L2：备份元数据与分片发现层** | `meta.rs`、`snapshot.rs`、`paths.rs`、`schema.rs` | 解析备份目录，向 L3 提供**统计信息**与 **`SegmentSplit` 分片文件清单**。`snapshot.rs` 仅依赖 `io` + `avro`，由 `meta.rs` 单向调用，彻底消除 `snapshot ↔ meta` 与 `snapshot → scan` 反向依赖 |
-| **L1：单文件物理格式层** | `parquet/`、`avro.rs`、`binlog.rs`、`tombstone.rs` | 纯单文件/字节流解码器，不感知备份目录结构或 DuckDB 表函数，仅依赖 L0 |
+| **L3：DuckDB Read 算子层（`functions/`）** | `functions/{version,backups,collections,output}.rs`、`functions/scan/{mod,cursor,decode,sink}.rs` | 统一由 `functions/mod.rs` 注册 DuckDB 函数并实现四阶段回调。`scan/` 按生命周期拆为入口注册（`mod`）、锁步游标（`cursor`）、逻辑解码（`decode`）、向量写入（`sink`）；共用 `output.rs` 写入与参数辅助 |
+| **L2：备份元数据与分片发现层（`backup/`）** | `backup/{meta,segment,snapshot,paths,schema}.rs` | 解析备份目录、执行单遍分片打开与四级 `field_id` 归属（`segment.rs`），向 L3 提供**统计信息**与 **`SegmentSplit` 分片文件清单**。`snapshot.rs` 仅依赖 `io` + `format/avro`，由 `meta.rs` 单向调用 |
+| **L1：单文件物理格式层（`format/`）** | `format/parquet/`、`format/{avro,binlog,tombstone}.rs` | 纯单文件/字节流解码器，不感知备份目录结构或 DuckDB 表函数，仅依赖 L0 |
 | **L0：基础 I/O 与错误原语层** | `io.rs` | 提供 `BlockSource`、`FileView` 以及通用 `FileSystem` 字节/JSON 读取辅助，解除 `binlog → parquet` 的倒挂依赖 |
 
 ---

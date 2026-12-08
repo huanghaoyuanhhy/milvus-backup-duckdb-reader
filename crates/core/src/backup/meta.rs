@@ -16,8 +16,9 @@ use serde::{Deserialize, de::IgnoredAny};
 use duckdb_neo::{Error, Result, file::FileSystem};
 
 use crate::io::{parse_json, read_optional, read_required};
-use crate::paths::backup_log_paths;
-use crate::snapshot::{self, SnapshotBackupInfo};
+
+use super::paths::backup_log_paths;
+use super::snapshot::{self, SnapshotBackupInfo};
 
 // --- JSON shapes ------------------------------------------------------------
 

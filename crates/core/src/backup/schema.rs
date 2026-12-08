@@ -3,7 +3,7 @@
 
 use duckdb_neo::{Error, Result};
 
-use crate::meta::FieldMeta;
+use super::meta::FieldMeta;
 
 /// One parsed schema field of a collection.
 #[derive(Debug, Clone)]

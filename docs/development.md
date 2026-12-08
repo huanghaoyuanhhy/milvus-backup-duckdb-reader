@@ -77,5 +77,5 @@ make test_debug
 ## Contributing Conventions
 
 - Follow the [Conventional Commits](../AGENTS.md) rules in `AGENTS.md`.
-- Keep the **one-function-per-file** registration convention in `crates/core/src/`.
+- Keep the **one-function-per-module** registration convention under `crates/core/src/functions/`.
 - Add or update SQLLogicTests in [`test/sql/`](../test/sql) and verify `make test_debug` passes before opening a PR.

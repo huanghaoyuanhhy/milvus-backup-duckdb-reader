@@ -8,13 +8,13 @@
 flowchart LR
     Storage["Local Disk / s3:// (httpfs)"] --> FS["DuckDB FileSystem (FileView)"]
 
-    FS --> Meta["Meta JSON Reader (meta.rs)"]
+    FS --> Meta["Meta JSON Reader (backup/meta.rs)"]
     Meta --> F1["milvus_backups()"]
     Meta --> F2["milvus_backup_collections()"]
 
-    FS --> Binlog["Binlog v1 & v2 Parquet (binlog.rs, parquet/)"]
-    FS --> Snap["Snapshot Avro & Parquet (snapshot.rs, avro.rs)"]
-    FS --> Tomb["Delta & L0 Tombstones (tombstone.rs)"]
+    FS --> Binlog["Binlog v1 & v2 Parquet (format/binlog.rs, format/parquet/)"]
+    FS --> Snap["Snapshot Avro & Parquet (backup/snapshot.rs, format/avro.rs)"]
+    FS --> Tomb["Delta & L0 Tombstones (format/tombstone.rs)"]
 
     Binlog --> Scan["milvus_backup_scan() — Projection Pushdown & Early LIMIT"]
     Snap --> Scan
@@ -30,28 +30,29 @@ The Cargo workspace contains three crates, with dependency versions managed cent
 | --- | --- |
 | `crates/native` (`milvus_backup`) | Native `cdylib` and DuckDB C Extension API v2 entry point |
 | `crates/wasm` (`milvus_backup_wasm`) | WebAssembly `staticlib` sharing the same entry point |
-| `crates/core` (`milvus_backup_core`) | All extension logic (follows a **one-function-per-module** convention; `lib.rs` only declares modules and calls top-level `register`) |
+| `crates/core` (`milvus_backup_core`) | All extension logic (`lib.rs` delegates to `functions::register`; SQL entry points follow a **one-function-per-module** convention under `functions/`) |
 
 ### `crates/core/src/` Modules
 
-Modules are arranged in a strict bottom-up DAG (L0 → L3) with no upward or cyclic dependencies:
+Modules are organized into subdirectories matching a strict bottom-up DAG (L0 → L3) with no upward or cyclic dependencies:
 
 | Layer | Module | Responsibility |
 | --- | --- | --- |
-| **L3** | `version.rs` | `milvus_backup_version()` scalar function |
-| **L3** | `backups.rs` | `milvus_backups(root_path)` backup inventory table function (meta JSON only) |
-| **L3** | `collections.rs` | `milvus_backup_collections(...)` collection/schema table function (meta JSON only) |
-| **L3** | `scan/` (`mod.rs`, `cursor.rs`, `decode.rs`, `sink.rs`) | `milvus_backup_scan(...)` table function: DuckDB lifecycle & registration (`mod`), per-segment lockstep cursor & tombstone filtering (`cursor`), logical Parquet/LIST/LOB/sparse batch decoding (`decode`), and pure `DataChunk` vector writing (`sink`) |
-| **L3** | `output.rs` | Shared DuckDB bind-argument helpers and `DataChunk` vector helpers used across table functions |
-| **L2** | `segment.rs` | Single-pass segment insert-file opening and 4-tier `field_id` attribution (`ResolvedSegment`) |
-| **L2** | `meta.rs` | Shared meta JSON models/readers (`backup_meta.json`, `collection_meta.json`, `partition_meta.json`, `segment_meta.json`, `full_meta.json`), unified backup/collection stats, and unified `CollectionSplits` discovery |
-| **L2** | `snapshot.rs` | Milvus 3.0 snapshot bundle walker (`bundle/exports/<uuid>/...`); depends only on `io` and `avro` |
-| **L2** | `paths.rs` | Reconstructing backup-relative binlog paths across writer generations (`group_id` layout differences and L0 partition `-1`) |
-| **L2** | `schema.rs` | Milvus collection schema parsing and Milvus → DuckDB type mapping (`TargetKind`) |
-| **L1** | `binlog.rs` | Storage-v1 event envelope (`0xfffabc`) and storage-v2 bare Parquet dispatch |
-| **L1** | `parquet/` | Minimal in-house Parquet reader over `FileView` (PLAIN + dictionary, RLE/bit-packed levels, ZSTD/Snappy/uncompressed, 3-level `LIST`) |
-| **L1** | `avro.rs` | Generic Avro Object Container File (OCF) and raw binary decoder for snapshot and `milvus-storage` manifests |
-| **L1** | `tombstone.rs` | Segment-local delta log and collection-level L0 tombstone decoding across storage-v1/v2 formats |
+| **L3** | `functions/mod.rs` | Top-level DuckDB function registration (`functions::register`) |
+| **L3** | `functions/version.rs` | `milvus_backup_version()` scalar function |
+| **L3** | `functions/backups.rs` | `milvus_backups(root_path)` backup inventory table function (meta JSON only) |
+| **L3** | `functions/collections.rs` | `milvus_backup_collections(...)` collection/schema table function (meta JSON only) |
+| **L3** | `functions/scan/` (`mod.rs`, `cursor.rs`, `decode.rs`, `sink.rs`) | `milvus_backup_scan(...)` table function: DuckDB lifecycle & registration (`mod`), per-segment lockstep cursor & tombstone filtering (`cursor`), logical Parquet/LIST/LOB/sparse batch decoding (`decode`), and pure `DataChunk` vector writing (`sink`) |
+| **L3** | `functions/output.rs` | Shared DuckDB bind-argument helpers and `DataChunk` vector helpers used across table functions |
+| **L2** | `backup/segment.rs` | Single-pass segment insert-file opening and 4-tier `field_id` attribution (`ResolvedSegment`) |
+| **L2** | `backup/meta.rs` | Shared meta JSON models/readers (`backup_meta.json`, `collection_meta.json`, `partition_meta.json`, `segment_meta.json`, `full_meta.json`), unified backup/collection stats, and unified `CollectionSplits` discovery |
+| **L2** | `backup/snapshot.rs` | Milvus 3.0 snapshot bundle walker (`bundle/exports/<uuid>/...`); depends only on `io` and `format/avro` |
+| **L2** | `backup/paths.rs` | Reconstructing backup-relative binlog paths across writer generations (`group_id` layout differences and L0 partition `-1`) |
+| **L2** | `backup/schema.rs` | Milvus collection schema parsing and Milvus → DuckDB type mapping (`TargetKind`) |
+| **L1** | `format/binlog.rs` | Storage-v1 event envelope (`0xfffabc`) and storage-v2 bare Parquet dispatch |
+| **L1** | `format/parquet/` | Minimal in-house Parquet reader over `FileView` (PLAIN + dictionary, RLE/bit-packed levels, ZSTD/Snappy/uncompressed, 3-level `LIST`) |
+| **L1** | `format/avro.rs` | Generic Avro Object Container File (OCF) and raw binary decoder for snapshot and `milvus-storage` manifests |
+| **L1** | `format/tombstone.rs` | Segment-local delta log and collection-level L0 tombstone decoding across storage-v1/v2 formats |
 | **L0** | `io.rs` | Base I/O primitives (`BlockSource`, `FileView`, `FileSystem` read/JSON helpers, and candidate path probing) |
 
 ## Key Invariants

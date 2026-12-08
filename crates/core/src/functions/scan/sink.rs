@@ -15,8 +15,8 @@ use duckdb_neo::{
     vector::{RowWriter, Unknown},
 };
 
-use crate::parquet::Values;
-use crate::schema::TargetKind;
+use crate::backup::schema::TargetKind;
+use crate::format::parquet::Values;
 
 use super::decode::{ColumnBatch, FlatBatch, ListBatch, SparseBatch};
 
