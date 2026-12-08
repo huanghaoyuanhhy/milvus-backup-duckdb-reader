@@ -448,11 +448,11 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                 FunctionDocumentationBuilder::new()
                     .add_category("milvus")
                     .description(
-                        "Read the rows of one collection inside a Milvus backup as a table. \
-                         Delta-log tombstones are applied by default (pass apply_deletes = \
-                         false to see raw inserted rows); vector columns decode to FLOAT[dim] \
-                         arrays and sparse vectors to STRUCT(indices, values). Reads binlog \
-                         data, so it touches every matching file.",
+                        "Read the rows of a Milvus collection from a backup (given a root \
+                         directory and backup name). Deleted rows are excluded by default (pass \
+                         apply_deletes = false to include them, or include_system = true to \
+                         add __row_id and __timestamp); float vectors return as FLOAT[dim] \
+                         arrays and sparse vectors as STRUCT(indices, values).",
                     )
                     .add_example(
                         "scan a collection",
@@ -490,12 +490,11 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                 FunctionDocumentationBuilder::new()
                     .add_category("milvus")
                     .description(
-                        "Read the rows of one collection inside the Milvus backup directory \
-                         given by path (the directory containing meta/backup_meta.json). \
-                         Delta-log tombstones are applied by default (pass apply_deletes = \
-                         false to see raw inserted rows); vector columns decode to FLOAT[dim] \
-                         arrays and sparse vectors to STRUCT(indices, values). Reads binlog \
-                         data, so it touches every matching file.",
+                        "Read the rows of a Milvus collection from the backup at path. Deleted \
+                         rows are excluded by default (pass apply_deletes = false to include \
+                         them, or include_system = true to add __row_id and __timestamp); float \
+                         vectors return as FLOAT[dim] arrays and sparse vectors as \
+                         STRUCT(indices, values).",
                     )
                     .add_example(
                         "scan a collection of a backup directory",

@@ -265,9 +265,9 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                 FunctionDocumentationBuilder::new()
                     .add_category("milvus")
                     .description(
-                        "List the Milvus backups stored under a backup root path (local \
-                         directory or object storage such as s3:// via httpfs). One row per \
-                         backup; reads only metadata JSON files, never binlogs or manifests.",
+                        "List all Milvus backups under a root directory (local path or object \
+                         storage such as s3://). Returns one summary row per backup from \
+                         metadata without scanning collection data.",
                     )
                     .add_example(
                         "list backups",

@@ -288,9 +288,9 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                 FunctionDocumentationBuilder::new()
                     .add_category("milvus")
                     .description(
-                        "List the collections stored inside one Milvus backup, addressed by \
-                         backup root path and backup name. One row per collection; reads only \
-                         metadata JSON files, never binlogs or manifests.",
+                        "List the collections in a Milvus backup (given a root directory and \
+                         backup name), returning one row per collection with its schema, \
+                         indexes, and metadata without scanning row data.",
                     )
                     .add_example(
                         "list collections of a backup",
@@ -310,9 +310,9 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                 FunctionDocumentationBuilder::new()
                     .add_category("milvus")
                     .description(
-                        "List the collections stored inside the Milvus backup directory given \
-                         by path (the directory containing meta/backup_meta.json). One row per \
-                         collection; reads only metadata JSON files, never binlogs or manifests.",
+                        "List the collections in the Milvus backup at path, returning one row per \
+                         collection with its schema, indexes, and metadata without scanning row \
+                         data.",
                     )
                     .add_example(
                         "list collections of a backup directory",
