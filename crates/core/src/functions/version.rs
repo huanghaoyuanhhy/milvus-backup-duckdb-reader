@@ -25,7 +25,5 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
             Ok(())
         },
     )
-    .register(extension)?;
-
-    Ok(())
+    .register(extension)
 }

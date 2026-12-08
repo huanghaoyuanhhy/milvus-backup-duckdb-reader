@@ -117,14 +117,13 @@ where
             vector.set_child_size(items.len())?;
             vector
                 .list_writer()?
-                .set_elements(0, items.iter().map(|item| Some(item.borrow())))?;
+                .set_elements(0, items.iter().map(|item| Some(item.borrow())))
         }
         None => {
             vector.set_child_size(0)?;
-            vector.list_writer()?.set_null(0)?;
+            vector.list_writer()?.set_null(0)
         }
     }
-    Ok(())
 }
 
 /// Resize one projected output vector.
