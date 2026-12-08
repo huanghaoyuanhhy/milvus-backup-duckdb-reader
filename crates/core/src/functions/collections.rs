@@ -33,7 +33,9 @@ use crate::backup::meta::{
 };
 use crate::backup::schema::{consistency_level_name, data_type_name};
 
-use super::output::{backup_dir, constant_string, normalize_root, write_string_list};
+use super::output::{
+    backup_dir, constant_string, normalize_root, write_list, write_scalar, write_str,
+};
 
 pub(crate) struct CollectionsFunction {
     at_path: bool,
@@ -180,51 +182,24 @@ impl TableFunctionCallbacks for CollectionsFunction {
                 .collect()
         });
 
-        macro_rules! write_column {
-            ($index:expr, $ty:ty, $value:expr) => {{
-                let mut vector = output.get_vector_at_mut::<$ty>($index)?;
-                vector.set_size(1)?;
-                vector.writer()?.set_option(0, $value)?;
-            }};
-        }
-
-        macro_rules! write_struct_list {
-            ($index:expr, $ty:ty, $values:expr) => {{
-                let mut vector = output.get_vector_at_mut::<List<$ty>>($index)?;
-                vector.set_size(1)?;
-                match $values {
-                    Some(items) => {
-                        vector.set_child_size(items.len())?;
-                        vector
-                            .list_writer()?
-                            .set_elements(0, items.iter().map(Some))?;
-                    }
-                    None => {
-                        vector.set_child_size(0)?;
-                        vector.list_writer()?.set_null(0)?;
-                    }
-                }
-            }};
-        }
-
-        write_column!(0, String, bind_data.backup_name.as_deref());
-        write_column!(1, String, coll.db_name.as_deref());
-        write_column!(2, String, coll.collection_name.as_deref());
-        write_column!(3, i64, coll.collection_id.as_ref());
-        write_column!(4, u64, backup_timestamp.as_ref());
-        write_column!(5, u64, coll.backup_physical_timestamp.as_ref());
-        write_column!(6, i64, coll.shards_num.as_ref());
-        write_column!(7, String, consistency_level.as_deref());
-        write_column!(8, i64, coll.size.as_ref());
-        write_column!(9, i64, stats.partition_count.as_ref());
-        write_column!(10, i64, stats.segment_count.as_ref());
-        write_column!(11, i64, stats.num_rows_inserted.as_ref());
-        write_column!(12, bool, stats.has_delete_logs.as_ref());
-        write_column!(13, bool, coll.has_index.as_ref());
-        write_string_list(output, 14, coll.aliases.as_deref())?;
-        write_string_list(output, 15, stats.partition_names.as_deref())?;
-        write_struct_list!(16, IndexEntry, indexes.as_deref());
-        write_struct_list!(17, FieldEntry, fields.as_deref());
+        write_str(output, 0, bind_data.backup_name.as_deref())?;
+        write_str(output, 1, coll.db_name.as_deref())?;
+        write_str(output, 2, coll.collection_name.as_deref())?;
+        write_scalar(output, 3, coll.collection_id)?;
+        write_scalar(output, 4, backup_timestamp)?;
+        write_scalar(output, 5, coll.backup_physical_timestamp)?;
+        write_scalar(output, 6, coll.shards_num)?;
+        write_str(output, 7, consistency_level.as_deref())?;
+        write_scalar(output, 8, coll.size)?;
+        write_scalar(output, 9, stats.partition_count)?;
+        write_scalar(output, 10, stats.segment_count)?;
+        write_scalar(output, 11, stats.num_rows_inserted)?;
+        write_scalar(output, 12, stats.has_delete_logs)?;
+        write_scalar(output, 13, coll.has_index)?;
+        write_list(output, 14, coll.aliases.as_deref())?;
+        write_list(output, 15, stats.partition_names.as_deref())?;
+        write_list(output, 16, indexes.as_deref())?;
+        write_list(output, 17, fields.as_deref())?;
 
         Ok(())
     }
