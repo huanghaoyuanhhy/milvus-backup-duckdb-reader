@@ -69,3 +69,35 @@ query I
 SELECT count(*) FROM milvus_backups('test/fixtures/does-not-exist');
 ----
 0
+
+# bind performs zero I/O (fs.glob is deferred to init_global_state), so
+# DESCRIBE and EXPLAIN resolve the static schema without touching storage.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM milvus_backups('s3://does-not-exist/root')) LIMIT 3;
+----
+path	VARCHAR
+name	VARCHAR
+id	VARCHAR
+
+statement ok
+EXPLAIN SELECT * FROM milvus_backups('s3://does-not-exist/root');
+
+# Parallel execution preserves sorted backup-path order via batch indices.
+statement ok
+SET threads = 4;
+
+query T
+SELECT name FROM milvus_backups('test/fixtures/backups');
+----
+alpha
+beta
+clean
+gamma
+
+statement ok
+SET preserve_insertion_order = false;
+
+query I
+SELECT count(*) FROM milvus_backups('test/fixtures/backups');
+----
+4

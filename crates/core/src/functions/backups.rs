@@ -4,12 +4,20 @@
 //! JSON for snapshot backups), never binlogs or Avro manifests. All reads go
 //! through DuckDB's `FileSystem`, so `s3://` roots work wherever `httpfs` is
 //! loaded.
+//!
+//! Lifecycle alignment:
+//! * `bind`: validates `root_path` and declares the static output schema with
+//!   zero I/O (`EXPLAIN` / `DESCRIBE` never glob local disk or S3).
+//! * `init_global_state`: globs and sorts backup directories under `root_path`.
+//! * `exec` + `partition_data`: workers claim one backup at a time in parallel
+//!   and report its sorted index as the batch index so insertion-order
+//!   preservation yields rows sorted by backup path without serializing I/O.
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use duckdb_neo::{
-    DuckDBType, Result,
+    DuckDBType, Error, Result,
     bind_arguments::BindArguments,
     connection::Context,
     data_chunk::DataChunk,
@@ -17,8 +25,8 @@ use duckdb_neo::{
     file::FileSystem,
     signature::{FunctionDocumentationBuilder, FunctionParameter, SignatureBuilder},
     table_function::{
-        BindFunctionHandle, ExecColumnInfo, InitColumnData, OrderPreservation,
-        TableFunctionBuilder, TableFunctionCallbacks,
+        BindFunctionHandle, ExecColumnInfo, InitColumnData, OrderPreservation, PartitionData,
+        TableFunctionBuilder, TableFunctionCallbacks, TablePartitioningCallbacks,
     },
     types::{List, TimestampTzValue},
 };
@@ -32,11 +40,17 @@ use super::output::{constant_string, normalize_root, write_string_list};
 pub(crate) struct BackupsFunction;
 
 pub(crate) struct BindData {
-    backup_dirs: Vec<String>,
+    root: String,
 }
 
 pub(crate) struct GlobalState {
+    backup_dirs: Vec<String>,
     next_backup: AtomicUsize,
+}
+
+pub(crate) struct LocalState {
+    /// Sorted index of the backup emitted by this worker's latest `exec` call.
+    batch_index: Option<usize>,
 }
 
 const META_SUFFIX: &str = "/meta/backup_meta.json";
@@ -44,7 +58,7 @@ const META_SUFFIX: &str = "/meta/backup_meta.json";
 impl TableFunctionCallbacks for BackupsFunction {
     type BindData = BindData;
     type GlobalState = GlobalState;
-    type LocalState = ();
+    type LocalState = LocalState;
 
     fn bind(
         &self,
@@ -54,18 +68,7 @@ impl TableFunctionCallbacks for BackupsFunction {
     ) -> Result<Self::BindData> {
         let root = normalize_root(constant_string(&arguments, 0, "root_path")?);
 
-        let fs = FileSystem::new(context)?;
-        // DuckDB's v2 C API exposes glob rather than directory listing; httpfs
-        // evaluates this pattern hierarchically by delimiter per level.
-        let mut backup_dirs: Vec<String> = fs
-            .glob(&format!("{root}/*{META_SUFFIX}"))?
-            .into_iter()
-            .filter_map(|meta_path| meta_path.strip_suffix(META_SUFFIX).map(str::to_string))
-            .collect();
-        backup_dirs.sort();
-
-        bind_handle.set_cardinality(backup_dirs.len(), true)?;
-        bind_handle.set_order(OrderPreservation::None)?;
+        bind_handle.set_order(OrderPreservation::Insertion)?;
 
         bind_handle.add_result_column("path", &String::logical_type(context)?)?;
         bind_handle.add_result_column("name", &String::logical_type(context)?)?;
@@ -85,16 +88,27 @@ impl TableFunctionCallbacks for BackupsFunction {
         bind_handle.add_result_column("has_delete_logs", &bool::logical_type(context)?)?;
         bind_handle.add_result_column("has_rbac", &bool::logical_type(context)?)?;
 
-        Ok(BindData { backup_dirs })
+        Ok(BindData { root })
     }
 
     fn init_global_state(
         &self,
-        _context: &Context,
-        _bind_data: &Self::BindData,
+        context: &Context,
+        bind_data: &Self::BindData,
         _column_data: InitColumnData<'_>,
     ) -> Result<Option<Self::GlobalState>> {
+        let fs = FileSystem::new(context)?;
+        // DuckDB's v2 C API exposes glob rather than directory listing; httpfs
+        // evaluates this pattern hierarchically by delimiter per level.
+        let mut backup_dirs: Vec<String> = fs
+            .glob(&format!("{}/*{META_SUFFIX}", bind_data.root))?
+            .into_iter()
+            .filter_map(|meta_path| meta_path.strip_suffix(META_SUFFIX).map(str::to_string))
+            .collect();
+        backup_dirs.sort();
+
         Ok(Some(GlobalState {
+            backup_dirs,
             next_backup: AtomicUsize::new(0),
         }))
     }
@@ -102,33 +116,42 @@ impl TableFunctionCallbacks for BackupsFunction {
     fn max_threads(
         &self,
         _context: &Context,
-        bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
+        _bind_data: &Self::BindData,
+        global_state: Option<&Self::GlobalState>,
         _column_data: InitColumnData<'_>,
     ) -> Result<Option<NonZeroUsize>> {
-        Ok(NonZeroUsize::new(bind_data.backup_dirs.len()))
+        Ok(global_state.and_then(|global| NonZeroUsize::new(global.backup_dirs.len())))
+    }
+
+    fn init_local_state(
+        &self,
+        _context: &Context,
+        _bind_data: &Self::BindData,
+        _global_state: Option<&Self::GlobalState>,
+        _column_data: InitColumnData<'_>,
+    ) -> Result<Option<Self::LocalState>> {
+        Ok(Some(LocalState { batch_index: None }))
     }
 
     fn exec(
         &self,
         context: &Context,
-        bind_data: &Self::BindData,
-        _local_state: Option<&mut Self::LocalState>,
+        _bind_data: &Self::BindData,
+        local_state: Option<&mut Self::LocalState>,
         global_state: Option<&Self::GlobalState>,
         output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
-        let index = global_state
-            .expect("global state is always created by init_global_state")
-            .next_backup
-            .fetch_add(1, Ordering::SeqCst);
+        let global = global_state.expect("global state is always created by init_global_state");
+        let local = local_state.expect("local state is always created by init_local_state");
+        let index = global.next_backup.fetch_add(1, Ordering::SeqCst);
 
-        if index >= bind_data.backup_dirs.len() {
+        if index >= global.backup_dirs.len() {
             output.get_vector_at_mut::<String>(0)?.set_size(0)?;
             return Ok(());
         }
 
-        let dir = bind_data.backup_dirs[index].as_str();
+        let dir = global.backup_dirs[index].as_str();
         let fs = FileSystem::new(context)?;
         let row = BackupRow::read(&fs, dir)?;
 
@@ -157,7 +180,24 @@ impl TableFunctionCallbacks for BackupsFunction {
         write_column!(14, bool, row.stats.has_delete_logs.as_ref());
         write_column!(15, bool, row.has_rbac.as_ref());
 
+        local.batch_index = Some(index);
+
         Ok(())
+    }
+}
+
+impl TablePartitioningCallbacks for BackupsFunction {
+    fn partition_data(
+        &self,
+        _context: &Context,
+        _bind_data: &Self::BindData,
+        local_state: Option<&mut Self::LocalState>,
+        _global_state: Option<&Self::GlobalState>,
+        _partition_data: PartitionData<'_>,
+    ) -> Result<usize> {
+        local_state
+            .and_then(|local| local.batch_index)
+            .ok_or_else(|| Error::api_error("backups partition_data requested before any batch"))
     }
 }
 
@@ -276,6 +316,7 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
             ),
         BackupsFunction,
     )
+    .with_partitioning()
     .register(extension)?;
 
     Ok(())
