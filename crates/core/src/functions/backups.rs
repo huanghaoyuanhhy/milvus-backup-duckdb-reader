@@ -35,7 +35,7 @@ use crate::backup::meta::{
     BackupStats, CollectionMeta, LevelAttribution, read_backup_meta, read_collections,
 };
 
-use super::output::{constant_string, normalize_root, write_string_list};
+use super::output::{constant_string, normalize_root, write_list, write_scalar, write_str};
 
 pub(crate) struct BackupsFunction;
 
@@ -155,30 +155,22 @@ impl TableFunctionCallbacks for BackupsFunction {
         let fs = FileSystem::new(context)?;
         let row = BackupRow::read(&fs, dir)?;
 
-        macro_rules! write_column {
-            ($index:expr, $ty:ty, $value:expr) => {{
-                let mut vector = output.get_vector_at_mut::<$ty>($index)?;
-                vector.set_size(1)?;
-                vector.writer()?.set_option(0, $value)?;
-            }};
-        }
-
-        write_column!(0, String, Some(dir));
-        write_column!(1, String, row.name.as_deref());
-        write_column!(2, String, row.id.as_deref());
-        write_column!(3, String, row.milvus_version.as_deref());
-        write_column!(4, String, Some(row.format.as_str()));
-        write_column!(5, TimestampTzValue, row.created_at.as_ref());
-        write_column!(6, u64, row.backup_timestamp.as_ref());
-        write_column!(7, i64, row.size_bytes.as_ref());
-        write_string_list(output, 8, row.databases.as_deref())?;
-        write_string_list(output, 9, row.collection_names.as_deref())?;
-        write_column!(10, i64, row.collection_count.as_ref());
-        write_column!(11, i64, row.stats.partition_count.as_ref());
-        write_column!(12, i64, row.stats.segment_count.as_ref());
-        write_column!(13, i64, row.stats.num_rows_inserted.as_ref());
-        write_column!(14, bool, row.stats.has_delete_logs.as_ref());
-        write_column!(15, bool, row.has_rbac.as_ref());
+        write_str(output, 0, Some(dir))?;
+        write_str(output, 1, row.name.as_deref())?;
+        write_str(output, 2, row.id.as_deref())?;
+        write_str(output, 3, row.milvus_version.as_deref())?;
+        write_str(output, 4, Some(row.format.as_str()))?;
+        write_scalar(output, 5, row.created_at)?;
+        write_scalar(output, 6, row.backup_timestamp)?;
+        write_scalar(output, 7, row.size_bytes)?;
+        write_list(output, 8, row.databases.as_deref())?;
+        write_list(output, 9, row.collection_names.as_deref())?;
+        write_scalar(output, 10, row.collection_count)?;
+        write_scalar(output, 11, row.stats.partition_count)?;
+        write_scalar(output, 12, row.stats.segment_count)?;
+        write_scalar(output, 13, row.stats.num_rows_inserted)?;
+        write_scalar(output, 14, row.stats.has_delete_logs)?;
+        write_scalar(output, 15, row.has_rbac)?;
 
         local.batch_index = Some(index);
 

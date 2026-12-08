@@ -1,8 +1,13 @@
 //! Shared DuckDB table-function argument and `DataChunk` vector helpers.
 
+use std::borrow::Borrow;
+
 use duckdb_neo::{
-    Error, Result, bind_arguments::BindArguments, data_chunk::DataChunk, types::List,
-    vector::Unknown,
+    Error, Result,
+    bind_arguments::BindArguments,
+    data_chunk::DataChunk,
+    types::List,
+    vector::{RowWriter, Unknown, WithWriter, WritableNativeElement},
 };
 
 // --- bind argument & path helpers -------------------------------------------
@@ -72,20 +77,47 @@ pub(crate) fn optional_bool(
 
 // --- DataChunk vector helpers -----------------------------------------------
 
-/// Write a single-row `VARCHAR[]` column value (or NULL) at column `index`.
-pub(crate) fn write_string_list(
+/// Write a single-row scalar column value (or NULL) at column `index`.
+pub(crate) fn write_scalar<T: WritableNativeElement<Write = T>>(
     output: &mut DataChunk<'_>,
     index: usize,
-    values: Option<&[String]>,
+    value: Option<T>,
 ) -> Result<()> {
-    let mut vector = output.get_vector_at_mut::<List<String>>(index)?;
+    let mut vector = output.get_vector_at_mut::<T>(index)?;
+    vector.set_size(1)?;
+    vector.writer()?.set_option(0, value.as_ref())
+}
+
+/// Write a single-row `VARCHAR` column value (or NULL) at column `index`.
+pub(crate) fn write_str(
+    output: &mut DataChunk<'_>,
+    index: usize,
+    value: Option<&str>,
+) -> Result<()> {
+    let mut vector = output.get_vector_at_mut::<String>(index)?;
+    vector.set_size(1)?;
+    vector.writer()?.set_option(0, value)
+}
+
+/// Write a single-row `LIST<T>` column value (or NULL) at column `index`.
+pub(crate) fn write_list<T, V>(
+    output: &mut DataChunk<'_>,
+    index: usize,
+    values: Option<&[T]>,
+) -> Result<()>
+where
+    T: WithWriter + Borrow<V>,
+    V: ?Sized + 'static,
+    for<'w> T::Writer<'w>: RowWriter<Value = V>,
+{
+    let mut vector = output.get_vector_at_mut::<List<T>>(index)?;
     vector.set_size(1)?;
     match values {
-        Some(names) => {
-            vector.set_child_size(names.len())?;
+        Some(items) => {
+            vector.set_child_size(items.len())?;
             vector
                 .list_writer()?
-                .set_elements(0, names.iter().map(|name| Some(name.as_str())))?;
+                .set_elements(0, items.iter().map(|item| Some(item.borrow())))?;
         }
         None => {
             vector.set_child_size(0)?;
