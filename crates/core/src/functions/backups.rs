@@ -69,24 +69,7 @@ impl TableFunctionCallbacks for BackupsFunction {
         let root = normalize_root(constant_string(&arguments, 0, "root_path")?);
 
         bind_handle.set_order(OrderPreservation::Insertion)?;
-
-        bind_handle.add_result_column("path", &String::logical_type(context)?)?;
-        bind_handle.add_result_column("name", &String::logical_type(context)?)?;
-        bind_handle.add_result_column("id", &String::logical_type(context)?)?;
-        bind_handle.add_result_column("milvus_version", &String::logical_type(context)?)?;
-        bind_handle.add_result_column("format", &String::logical_type(context)?)?;
-        bind_handle.add_result_column("created_at", &TimestampTzValue::logical_type(context)?)?;
-        bind_handle.add_result_column("backup_timestamp", &u64::logical_type(context)?)?;
-        bind_handle.add_result_column("size_bytes", &i64::logical_type(context)?)?;
-        bind_handle.add_result_column("databases", &List::<String>::logical_type(context)?)?;
-        bind_handle
-            .add_result_column("collection_names", &List::<String>::logical_type(context)?)?;
-        bind_handle.add_result_column("collection_count", &i64::logical_type(context)?)?;
-        bind_handle.add_result_column("partition_count", &i64::logical_type(context)?)?;
-        bind_handle.add_result_column("segment_count", &i64::logical_type(context)?)?;
-        bind_handle.add_result_column("num_rows_inserted", &i64::logical_type(context)?)?;
-        bind_handle.add_result_column("has_delete_logs", &bool::logical_type(context)?)?;
-        bind_handle.add_result_column("has_rbac", &bool::logical_type(context)?)?;
+        BackupRow::bind_columns(context, &bind_handle)?;
 
         Ok(BindData { root })
     }
@@ -156,24 +139,7 @@ impl TableFunctionCallbacks for BackupsFunction {
 
         let dir = global.backup_dirs[index].as_str();
         let fs = FileSystem::new(context)?;
-        let row = BackupRow::read(&fs, dir)?;
-
-        write_str(output, 0, Some(dir))?;
-        write_str(output, 1, row.name.as_deref())?;
-        write_str(output, 2, row.id.as_deref())?;
-        write_str(output, 3, row.milvus_version.as_deref())?;
-        write_str(output, 4, Some(row.format.as_str()))?;
-        write_scalar(output, 5, row.created_at)?;
-        write_scalar(output, 6, row.backup_timestamp)?;
-        write_scalar(output, 7, row.size_bytes)?;
-        write_list(output, 8, row.databases.as_deref())?;
-        write_list(output, 9, row.collection_names.as_deref())?;
-        write_scalar(output, 10, row.collection_count)?;
-        write_scalar(output, 11, row.stats.partition_count)?;
-        write_scalar(output, 12, row.stats.segment_count)?;
-        write_scalar(output, 13, row.stats.num_rows_inserted)?;
-        write_scalar(output, 14, row.stats.has_delete_logs)?;
-        write_scalar(output, 15, row.has_rbac)?;
+        BackupRow::read(&fs, dir)?.write(output)?;
 
         local.batch_index = Some(index);
 
@@ -197,6 +163,7 @@ impl TablePartitioningCallbacks for BackupsFunction {
 }
 
 struct BackupRow {
+    path: String,
     name: Option<String>,
     id: Option<String>,
     milvus_version: Option<String>,
@@ -212,7 +179,28 @@ struct BackupRow {
 }
 
 impl BackupRow {
-    fn read(fs: &FileSystem, dir: &str) -> Result<BackupRow> {
+    fn bind_columns(context: &Context, bind_handle: &BindFunctionHandle<'_>) -> Result<()> {
+        bind_handle.add_result_column("path", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("name", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("id", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("milvus_version", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("format", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("created_at", &TimestampTzValue::logical_type(context)?)?;
+        bind_handle.add_result_column("backup_timestamp", &u64::logical_type(context)?)?;
+        bind_handle.add_result_column("size_bytes", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("databases", &List::<String>::logical_type(context)?)?;
+        bind_handle
+            .add_result_column("collection_names", &List::<String>::logical_type(context)?)?;
+        bind_handle.add_result_column("collection_count", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("partition_count", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("segment_count", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("num_rows_inserted", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("has_delete_logs", &bool::logical_type(context)?)?;
+        bind_handle.add_result_column("has_rbac", &bool::logical_type(context)?)?;
+        Ok(())
+    }
+
+    fn read(fs: &FileSystem, dir: &str) -> Result<Self> {
         let meta = read_backup_meta(fs, dir, None)?;
         let is_snapshot = meta.is_snapshot();
         let format = meta.format_name().to_string();
@@ -275,6 +263,7 @@ impl BackupRow {
         };
 
         Ok(BackupRow {
+            path: dir.to_string(),
             name: meta.name,
             id: meta.id,
             milvus_version: meta.milvus_version,
@@ -288,6 +277,26 @@ impl BackupRow {
             stats,
             has_rbac,
         })
+    }
+
+    fn write(&self, output: &mut DataChunk<'_>) -> Result<()> {
+        write_str(output, 0, Some(self.path.as_str()))?;
+        write_str(output, 1, self.name.as_deref())?;
+        write_str(output, 2, self.id.as_deref())?;
+        write_str(output, 3, self.milvus_version.as_deref())?;
+        write_str(output, 4, Some(self.format.as_str()))?;
+        write_scalar(output, 5, self.created_at)?;
+        write_scalar(output, 6, self.backup_timestamp)?;
+        write_scalar(output, 7, self.size_bytes)?;
+        write_list(output, 8, self.databases.as_deref())?;
+        write_list(output, 9, self.collection_names.as_deref())?;
+        write_scalar(output, 10, self.collection_count)?;
+        write_scalar(output, 11, self.stats.partition_count)?;
+        write_scalar(output, 12, self.stats.segment_count)?;
+        write_scalar(output, 13, self.stats.num_rows_inserted)?;
+        write_scalar(output, 14, self.stats.has_delete_logs)?;
+        write_scalar(output, 15, self.has_rbac)?;
+        Ok(())
     }
 }
 
