@@ -3,12 +3,15 @@
 //! Milvus backup.
 //!
 //! Lifecycle alignment:
-//! * `bind`: reads only `backup_meta.json` and `collection_meta.json` to
-//!   validate the backup directory, set exact cardinality, and declare columns.
-//! * `init_global_state`: loads `partition_meta.json` + `segment_meta.json`
-//!   once for binlog backups (`EXPLAIN` / `DESCRIBE` skip level files).
-//! * `exec`: workers claim one collection at a time and resolve per-collection
-//!   stats (reading snapshot bundle metadata JSON concurrently across threads).
+//! * `bind`: validates arguments and declares the static output schema with
+//!   zero I/O (`EXPLAIN` / `DESCRIBE` never touch local disk or S3).
+//! * `init_global_state`: reads `backup_meta.json`, `collection_meta.json`,
+//!   and (for binlog backups) `partition_meta.json` + `segment_meta.json`.
+//! * `exec` + `partition_data`: workers claim one collection at a time in
+//!   parallel, resolve per-collection stats (reading snapshot bundle metadata
+//!   JSON concurrently across threads), and report its metadata index as the
+//!   batch index so insertion-order preservation yields rows in
+//!   `collection_meta.json` order without serializing I/O.
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,8 +25,8 @@ use duckdb_neo::{
     file::FileSystem,
     signature::{FunctionDocumentationBuilder, FunctionParameter, SignatureBuilder},
     table_function::{
-        BindFunctionHandle, ExecColumnInfo, InitColumnData, OrderPreservation,
-        TableFunctionBuilder, TableFunctionCallbacks,
+        BindFunctionHandle, ExecColumnInfo, InitColumnData, OrderPreservation, PartitionData,
+        TableFunctionBuilder, TableFunctionCallbacks, TablePartitioningCallbacks,
     },
     types::List,
 };
@@ -43,15 +46,145 @@ pub(crate) struct CollectionsFunction {
 
 pub(crate) struct BindData {
     dir: String,
-    backup_name: Option<String>,
-    backup_timestamp: Option<u64>,
-    is_snapshot: bool,
-    colls: Vec<CollectionMeta>,
+    provided_name: Option<String>,
 }
 
 pub(crate) struct GlobalState {
-    next_collection: AtomicUsize,
+    backup_name: Option<String>,
+    backup_timestamp: Option<u64>,
+    colls: Vec<CollectionMeta>,
     levels: Option<LevelAttribution>,
+    next_collection: AtomicUsize,
+}
+
+pub(crate) struct LocalState {
+    /// Index of the collection emitted by this worker's latest `exec` call.
+    batch_index: Option<usize>,
+}
+
+impl TableFunctionCallbacks for CollectionsFunction {
+    type BindData = BindData;
+    type GlobalState = GlobalState;
+    type LocalState = LocalState;
+
+    fn bind(
+        &self,
+        context: &Context,
+        arguments: BindArguments<'_>,
+        bind_handle: BindFunctionHandle<'_>,
+    ) -> Result<Self::BindData> {
+        let (dir, provided_name) = if self.at_path {
+            let path = normalize_root(constant_string(&arguments, 0, "path")?);
+            (path, None)
+        } else {
+            let root = normalize_root(constant_string(&arguments, 0, "root_path")?);
+            let backup_name = constant_string(&arguments, 1, "backup_name")?;
+            let dir = backup_dir(&root, &backup_name)?;
+            (dir, Some(backup_name))
+        };
+
+        bind_handle.set_order(OrderPreservation::Insertion)?;
+        CollectionRow::bind_columns(context, &bind_handle)?;
+
+        Ok(BindData { dir, provided_name })
+    }
+
+    fn init_global_state(
+        &self,
+        context: &Context,
+        bind_data: &Self::BindData,
+        _column_data: InitColumnData<'_>,
+    ) -> Result<Option<Self::GlobalState>> {
+        let fs = FileSystem::new(context)?;
+        let backup_meta = read_backup_meta(
+            &fs,
+            &bind_data.dir,
+            Some("milvus_backup_collections(root_path, backup_name)"),
+        )?;
+        let is_snapshot = backup_meta.is_snapshot();
+        let colls = read_required_collections(&fs, &bind_data.dir, is_snapshot)?;
+        let levels = if is_snapshot {
+            None
+        } else {
+            Some(LevelAttribution::load(&fs, &bind_data.dir)?)
+        };
+        let backup_name = bind_data.provided_name.clone().or(backup_meta.name);
+        let backup_timestamp = backup_meta.backup_timestamp;
+
+        Ok(Some(GlobalState {
+            backup_name,
+            backup_timestamp,
+            colls,
+            levels,
+            next_collection: AtomicUsize::new(0),
+        }))
+    }
+
+    fn max_threads(
+        &self,
+        _context: &Context,
+        _bind_data: &Self::BindData,
+        global_state: Option<&Self::GlobalState>,
+        _column_data: InitColumnData<'_>,
+    ) -> Result<Option<NonZeroUsize>> {
+        Ok(global_state.and_then(|global| NonZeroUsize::new(global.colls.len())))
+    }
+
+    fn init_local_state(
+        &self,
+        _context: &Context,
+        _bind_data: &Self::BindData,
+        _global_state: Option<&Self::GlobalState>,
+        _column_data: InitColumnData<'_>,
+    ) -> Result<Option<Self::LocalState>> {
+        Ok(Some(LocalState { batch_index: None }))
+    }
+
+    fn exec(
+        &self,
+        context: &Context,
+        bind_data: &Self::BindData,
+        local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
+        _column_info: ExecColumnInfo<'_>,
+    ) -> Result<()> {
+        let Some(global) = global_state else {
+            return Err(Error::api_error("collections global state missing"));
+        };
+        let Some(local) = local_state else {
+            return Err(Error::api_error("collections local state missing"));
+        };
+        let index = global.next_collection.fetch_add(1, Ordering::Relaxed);
+
+        if index >= global.colls.len() {
+            return output.get_vector_at_mut::<String>(0)?.set_size(0);
+        }
+
+        let coll = &global.colls[index];
+        CollectionRow::read(context, &bind_data.dir, global, coll)?.write(output)?;
+
+        local.batch_index = Some(index);
+
+        Ok(())
+    }
+}
+
+impl TablePartitioningCallbacks for CollectionsFunction {
+    fn partition_data(
+        &self,
+        _context: &Context,
+        _bind_data: &Self::BindData,
+        local_state: Option<&mut Self::LocalState>,
+        _global_state: Option<&Self::GlobalState>,
+        _partition_data: PartitionData<'_>,
+    ) -> Result<usize> {
+        local_state
+            .and_then(|local| local.batch_index)
+            .ok_or_else(|| {
+                Error::api_error("collections partition_data requested before any batch")
+            })
+    }
 }
 
 #[derive(AsDuckDB)]
@@ -75,86 +208,63 @@ struct FieldEntry {
     is_dynamic: Option<bool>,
 }
 
-impl TableFunctionCallbacks for CollectionsFunction {
-    type BindData = BindData;
-    type GlobalState = GlobalState;
-    type LocalState = ();
+struct CollectionRow<'a> {
+    backup_name: Option<&'a str>,
+    db_name: Option<&'a str>,
+    collection_name: Option<&'a str>,
+    collection_id: Option<i64>,
+    backup_timestamp: Option<u64>,
+    backup_physical_timestamp: Option<u64>,
+    shards_num: Option<i64>,
+    consistency_level: Option<String>,
+    size_bytes: Option<i64>,
+    stats: CollectionStats,
+    has_index: Option<bool>,
+    aliases: Option<&'a [String]>,
+    indexes: Option<Vec<IndexEntry>>,
+    fields: Option<Vec<FieldEntry>>,
+}
 
-    fn bind(
-        &self,
-        context: &Context,
-        arguments: BindArguments<'_>,
-        bind_handle: BindFunctionHandle<'_>,
-    ) -> Result<Self::BindData> {
-        let (dir, provided_name) = if self.at_path {
-            let path = normalize_root(constant_string(&arguments, 0, "path")?);
-            (path, None)
-        } else {
-            let root = normalize_root(constant_string(&arguments, 0, "root_path")?);
-            let backup_name = constant_string(&arguments, 1, "backup_name")?;
-            let dir = backup_dir(&root, &backup_name)?;
-            (dir, Some(backup_name))
-        };
-        bind_backup_dir(context, dir, provided_name, bind_handle)
+impl<'a> CollectionRow<'a> {
+    fn bind_columns(context: &Context, bind_handle: &BindFunctionHandle<'_>) -> Result<()> {
+        bind_handle.add_result_column("backup_name", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("db_name", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("collection_name", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("collection_id", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("backup_timestamp", &u64::logical_type(context)?)?;
+        bind_handle.add_result_column("backup_physical_timestamp", &u64::logical_type(context)?)?;
+        bind_handle.add_result_column("shards_num", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("consistency_level", &String::logical_type(context)?)?;
+        bind_handle.add_result_column("size_bytes", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("partition_count", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("segment_count", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("num_rows_inserted", &i64::logical_type(context)?)?;
+        bind_handle.add_result_column("has_delete_logs", &bool::logical_type(context)?)?;
+        bind_handle.add_result_column("has_index", &bool::logical_type(context)?)?;
+        bind_handle.add_result_column("aliases", &List::<String>::logical_type(context)?)?;
+        bind_handle
+            .add_result_column("partition_names", &List::<String>::logical_type(context)?)?;
+        bind_handle.add_result_column("indexes", &List::<IndexEntry>::logical_type(context)?)?;
+        bind_handle.add_result_column("fields", &List::<FieldEntry>::logical_type(context)?)?;
+        Ok(())
     }
 
-    fn init_global_state(
-        &self,
+    fn read(
         context: &Context,
-        bind_data: &Self::BindData,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::GlobalState>> {
-        let levels = if bind_data.is_snapshot {
-            None
-        } else {
-            let fs = FileSystem::new(context)?;
-            Some(LevelAttribution::load(&fs, &bind_data.dir)?)
-        };
-        Ok(Some(GlobalState {
-            next_collection: AtomicUsize::new(0),
-            levels,
-        }))
-    }
-
-    fn max_threads(
-        &self,
-        _context: &Context,
-        bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<Option<NonZeroUsize>> {
-        Ok(NonZeroUsize::new(bind_data.colls.len()))
-    }
-
-    fn exec(
-        &self,
-        context: &Context,
-        bind_data: &Self::BindData,
-        _local_state: Option<&mut Self::LocalState>,
-        global_state: Option<&Self::GlobalState>,
-        output: &mut DataChunk<'_>,
-        _column_info: ExecColumnInfo<'_>,
-    ) -> Result<()> {
-        let Some(global) = global_state else {
-            return Err(Error::api_error("collections global state missing"));
-        };
-        let claimed = global.next_collection.fetch_add(1, Ordering::Relaxed);
-
-        if claimed >= bind_data.colls.len() {
-            return output.get_vector_at_mut::<String>(0)?.set_size(0);
-        }
-
-        let coll = &bind_data.colls[claimed];
+        dir: &str,
+        global: &'a GlobalState,
+        coll: &'a CollectionMeta,
+    ) -> Result<Self> {
         let stats = match &global.levels {
             Some(levels) => levels.collection_stats(coll),
             None => {
                 let fs = FileSystem::new(context)?;
-                CollectionStats::from_snapshot(&fs, &bind_data.dir, coll)
+                CollectionStats::from_snapshot(&fs, dir, coll)
             }
         };
-        let backup_timestamp = coll.backup_timestamp.or(bind_data.backup_timestamp);
+        let backup_timestamp = coll.backup_timestamp.or(global.backup_timestamp);
         let consistency_level = coll.consistency_level.map(consistency_level_name);
-        let indexes: Option<Vec<IndexEntry>> = coll.index_infos.as_ref().map(|infos| {
+        let indexes = coll.index_infos.as_ref().map(|infos| {
             infos
                 .iter()
                 .map(|info| IndexEntry {
@@ -164,7 +274,7 @@ impl TableFunctionCallbacks for CollectionsFunction {
                 })
                 .collect()
         });
-        let fields: Option<Vec<FieldEntry>> = coll.schema.as_ref().map(|schema| {
+        let fields = coll.schema.as_ref().map(|schema| {
             schema
                 .fields
                 .as_deref()
@@ -183,75 +293,45 @@ impl TableFunctionCallbacks for CollectionsFunction {
                 .collect()
         });
 
-        write_str(output, 0, bind_data.backup_name.as_deref())?;
-        write_str(output, 1, coll.db_name.as_deref())?;
-        write_str(output, 2, coll.collection_name.as_deref())?;
-        write_scalar(output, 3, coll.collection_id)?;
-        write_scalar(output, 4, backup_timestamp)?;
-        write_scalar(output, 5, coll.backup_physical_timestamp)?;
-        write_scalar(output, 6, coll.shards_num)?;
-        write_str(output, 7, consistency_level.as_deref())?;
-        write_scalar(output, 8, coll.size)?;
-        write_scalar(output, 9, stats.partition_count)?;
-        write_scalar(output, 10, stats.segment_count)?;
-        write_scalar(output, 11, stats.num_rows_inserted)?;
-        write_scalar(output, 12, stats.has_delete_logs)?;
-        write_scalar(output, 13, coll.has_index)?;
-        write_list(output, 14, coll.aliases.as_deref())?;
-        write_list(output, 15, stats.partition_names.as_deref())?;
-        write_list(output, 16, indexes.as_deref())?;
-        write_list(output, 17, fields.as_deref())?;
+        Ok(CollectionRow {
+            backup_name: global.backup_name.as_deref(),
+            db_name: coll.db_name.as_deref(),
+            collection_name: coll.collection_name.as_deref(),
+            collection_id: coll.collection_id,
+            backup_timestamp,
+            backup_physical_timestamp: coll.backup_physical_timestamp,
+            shards_num: coll.shards_num,
+            consistency_level,
+            size_bytes: coll.size,
+            stats,
+            has_index: coll.has_index,
+            aliases: coll.aliases.as_deref(),
+            indexes,
+            fields,
+        })
+    }
 
+    fn write(&self, output: &mut DataChunk<'_>) -> Result<()> {
+        write_str(output, 0, self.backup_name)?;
+        write_str(output, 1, self.db_name)?;
+        write_str(output, 2, self.collection_name)?;
+        write_scalar(output, 3, self.collection_id)?;
+        write_scalar(output, 4, self.backup_timestamp)?;
+        write_scalar(output, 5, self.backup_physical_timestamp)?;
+        write_scalar(output, 6, self.shards_num)?;
+        write_str(output, 7, self.consistency_level.as_deref())?;
+        write_scalar(output, 8, self.size_bytes)?;
+        write_scalar(output, 9, self.stats.partition_count)?;
+        write_scalar(output, 10, self.stats.segment_count)?;
+        write_scalar(output, 11, self.stats.num_rows_inserted)?;
+        write_scalar(output, 12, self.stats.has_delete_logs)?;
+        write_scalar(output, 13, self.has_index)?;
+        write_list(output, 14, self.aliases)?;
+        write_list(output, 15, self.stats.partition_names.as_deref())?;
+        write_list(output, 16, self.indexes.as_deref())?;
+        write_list(output, 17, self.fields.as_deref())?;
         Ok(())
     }
-}
-
-fn bind_backup_dir(
-    context: &Context,
-    dir: String,
-    provided_name: Option<String>,
-    bind_handle: BindFunctionHandle<'_>,
-) -> Result<BindData> {
-    let fs = FileSystem::new(context)?;
-    let backup_meta = read_backup_meta(
-        &fs,
-        &dir,
-        Some("milvus_backup_collections(root_path, backup_name)"),
-    )?;
-    let is_snapshot = backup_meta.is_snapshot();
-    let colls = read_required_collections(&fs, &dir, is_snapshot)?;
-
-    bind_handle.set_cardinality(colls.len(), true)?;
-    bind_handle.set_order(OrderPreservation::None)?;
-
-    bind_handle.add_result_column("backup_name", &String::logical_type(context)?)?;
-    bind_handle.add_result_column("db_name", &String::logical_type(context)?)?;
-    bind_handle.add_result_column("collection_name", &String::logical_type(context)?)?;
-    bind_handle.add_result_column("collection_id", &i64::logical_type(context)?)?;
-    bind_handle.add_result_column("backup_timestamp", &u64::logical_type(context)?)?;
-    bind_handle.add_result_column("backup_physical_timestamp", &u64::logical_type(context)?)?;
-    bind_handle.add_result_column("shards_num", &i64::logical_type(context)?)?;
-    bind_handle.add_result_column("consistency_level", &String::logical_type(context)?)?;
-    bind_handle.add_result_column("size_bytes", &i64::logical_type(context)?)?;
-    bind_handle.add_result_column("partition_count", &i64::logical_type(context)?)?;
-    bind_handle.add_result_column("segment_count", &i64::logical_type(context)?)?;
-    bind_handle.add_result_column("num_rows_inserted", &i64::logical_type(context)?)?;
-    bind_handle.add_result_column("has_delete_logs", &bool::logical_type(context)?)?;
-    bind_handle.add_result_column("has_index", &bool::logical_type(context)?)?;
-    bind_handle.add_result_column("aliases", &List::<String>::logical_type(context)?)?;
-    bind_handle.add_result_column("partition_names", &List::<String>::logical_type(context)?)?;
-    bind_handle.add_result_column("indexes", &List::<IndexEntry>::logical_type(context)?)?;
-    bind_handle.add_result_column("fields", &List::<FieldEntry>::logical_type(context)?)?;
-
-    let backup_name = provided_name.or(backup_meta.name);
-    let backup_timestamp = backup_meta.backup_timestamp;
-    Ok(BindData {
-        dir,
-        backup_name,
-        backup_timestamp,
-        is_snapshot,
-        colls,
-    })
 }
 
 pub(crate) fn register(extension: &Extension) -> Result<()> {
@@ -276,6 +356,7 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
             ),
         CollectionsFunction { at_path: false },
     )
+    .with_partitioning()
     .register(extension)?;
 
     TableFunctionBuilder::new(
@@ -298,5 +379,6 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
             ),
         CollectionsFunction { at_path: true },
     )
+    .with_partitioning()
     .register(extension)
 }

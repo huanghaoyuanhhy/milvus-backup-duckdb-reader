@@ -120,3 +120,49 @@ SELECT * FROM milvus_backup_collections('test/fixtures/backups');
 statement error
 SELECT * FROM milvus_backup_collections('test/fixtures/does-not-exist');
 ----
+
+# bind performs zero I/O (meta JSON reads are deferred to init_global_state),
+# so DESCRIBE and EXPLAIN resolve the static schema without touching storage.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM milvus_backup_collections('s3://does-not-exist/root', 'missing')) LIMIT 3;
+----
+backup_name	VARCHAR
+db_name	VARCHAR
+collection_name	VARCHAR
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM milvus_backup_collections('s3://does-not-exist/backup')) LIMIT 3;
+----
+backup_name	VARCHAR
+db_name	VARCHAR
+collection_name	VARCHAR
+
+statement ok
+EXPLAIN SELECT * FROM milvus_backup_collections('s3://does-not-exist/root', 'missing');
+
+statement ok
+EXPLAIN SELECT * FROM milvus_backup_collections('s3://does-not-exist/backup');
+
+# Parallel execution preserves collection_meta.json order via batch indices.
+statement ok
+SET threads = 4;
+
+query T
+SELECT collection_name FROM milvus_backup_collections('test/fixtures/backups', 'beta');
+----
+messages
+users
+
+query TT
+SELECT backup_name, collection_name FROM milvus_backup_collections('test/fixtures/backups/beta');
+----
+beta	messages
+beta	users
+
+statement ok
+SET preserve_insertion_order = false;
+
+query I
+SELECT count(*) FROM milvus_backup_collections('test/fixtures/backups', 'beta');
+----
+2
