@@ -32,7 +32,7 @@ use duckdb_neo::{
 };
 
 use crate::backup::meta::{
-    BackupStats, CollectionMeta, LevelAttribution, read_backup_meta, read_collections,
+    BackupStats, CollectionMeta, LevelAttribution, read_backup_meta, read_collections_optional,
 };
 
 use super::output::{constant_string, normalize_root, write_list, write_scalar, write_str};
@@ -206,7 +206,7 @@ impl BackupRow {
         let format = meta.format_name().to_string();
         let has_rbac = meta.has_rbac();
 
-        let colls = read_collections(fs, dir, is_snapshot)?;
+        let colls = read_collections_optional(fs, dir, is_snapshot)?;
 
         // `start_time` is ms (older writer); newer writers stamp per-collection
         // `backup_physical_timestamp` in seconds.

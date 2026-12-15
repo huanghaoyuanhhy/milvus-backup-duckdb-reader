@@ -266,10 +266,22 @@ pub(crate) fn read_backup_meta(
     parse_json(&read_required(fs, &path)?, &path)
 }
 
-/// Read `collection_meta.json` (`None` when absent) and merge collection-level
-/// L0 segments from `full_meta.json` when a binlog writer omitted them from
-/// `collection_meta.json`.
+/// Read `collection_meta.json` (erroring when missing) and merge
+/// collection-level L0 segments from `full_meta.json` when a binlog writer
+/// omitted them from `collection_meta.json`.
 pub(crate) fn read_collections(
+    fs: &FileSystem,
+    dir: &str,
+    is_snapshot: bool,
+) -> Result<Vec<CollectionMeta>> {
+    read_collections_optional(fs, dir, is_snapshot)?.ok_or_else(|| {
+        Error::invalid_input(format!("file not found: {dir}/meta/collection_meta.json"))
+    })
+}
+
+/// Same as [`read_collections`], returning `Ok(None)` when
+/// `collection_meta.json` is absent.
+pub(crate) fn read_collections_optional(
     fs: &FileSystem,
     dir: &str,
     is_snapshot: bool,
@@ -292,17 +304,6 @@ pub(crate) fn read_collections(
         }
     }
     Ok(Some(colls))
-}
-
-/// Same as [`read_collections`], erroring if `collection_meta.json` is missing.
-pub(crate) fn read_required_collections(
-    fs: &FileSystem,
-    dir: &str,
-    is_snapshot: bool,
-) -> Result<Vec<CollectionMeta>> {
-    read_collections(fs, dir, is_snapshot)?.ok_or_else(|| {
-        Error::invalid_input(format!("file not found: {dir}/meta/collection_meta.json"))
-    })
 }
 
 fn read_full_meta_l0(fs: &FileSystem, dir: &str) -> Result<HashMap<i64, Vec<SegmentMeta>>> {
