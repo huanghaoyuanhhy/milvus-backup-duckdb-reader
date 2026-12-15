@@ -42,7 +42,7 @@ use duckdb_neo::{
 };
 
 use crate::backup::meta::{
-    CollectionSplits, SegmentSplit, SplitSource, read_backup_meta, read_required_collections,
+    CollectionSplits, SegmentSplit, SplitSource, read_backup_meta, read_collections,
     resolve_collection,
 };
 use crate::backup::schema::{self, MilvusField, TargetKind};
@@ -152,7 +152,7 @@ impl TableFunctionCallbacks for ScanFunction {
         let backup_meta = read_backup_meta(&fs, &dir, overload_hint)?;
         let is_snapshot = backup_meta.is_snapshot();
 
-        let colls = read_required_collections(&fs, &dir, is_snapshot)?;
+        let colls = read_collections(&fs, &dir, is_snapshot)?;
         let target = resolve_collection(&colls, &collection_arg)?;
         let split_source = SplitSource::from_collection(is_snapshot, &collection_arg, target)?;
 

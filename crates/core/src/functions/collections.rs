@@ -32,7 +32,7 @@ use duckdb_neo::{
 };
 
 use crate::backup::meta::{
-    CollectionMeta, CollectionStats, LevelAttribution, read_backup_meta, read_required_collections,
+    CollectionMeta, CollectionStats, LevelAttribution, read_backup_meta, read_collections,
 };
 use crate::backup::schema::{consistency_level_name, data_type_name};
 
@@ -102,7 +102,7 @@ impl TableFunctionCallbacks for CollectionsFunction {
             Some("milvus_backup_collections(root_path, backup_name)"),
         )?;
         let is_snapshot = backup_meta.is_snapshot();
-        let colls = read_required_collections(&fs, &bind_data.dir, is_snapshot)?;
+        let colls = read_collections(&fs, &bind_data.dir, is_snapshot)?;
         let levels = if is_snapshot {
             None
         } else {
