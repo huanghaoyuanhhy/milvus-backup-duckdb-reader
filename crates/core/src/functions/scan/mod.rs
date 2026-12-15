@@ -140,7 +140,74 @@ impl TableFunctionCallbacks for ScanFunction {
             let backup_name = constant_string(&arguments, 1, "backup_name")?;
             (backup_dir(&root, &backup_name)?, 2)
         };
-        bind_after_dir(context, &arguments, &dir, collection_index, bind_handle)
+        let collection_arg = constant_string(&arguments, collection_index, "collection")?;
+        let apply_deletes = optional_bool(&arguments, collection_index + 1, "apply_deletes", true)?;
+        let include_system =
+            optional_bool(&arguments, collection_index + 2, "include_system", false)?;
+
+        let fs = FileSystem::new(context)?;
+        let overload_hint = self
+            .at_path
+            .then_some("milvus_backup_scan(root_path, backup_name, collection)");
+        let backup_meta = read_backup_meta(&fs, &dir, overload_hint)?;
+        let is_snapshot = backup_meta.is_snapshot();
+
+        let colls = read_required_collections(&fs, &dir, is_snapshot)?;
+        let target = resolve_collection(&colls, &collection_arg)?;
+        let split_source = SplitSource::from_collection(is_snapshot, &collection_arg, target)?;
+
+        let fields = schema::parse_fields(
+            target
+                .schema
+                .as_ref()
+                .and_then(|schema| schema.fields.as_deref()),
+        )?;
+        if fields.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "collection {collection_arg} has an empty schema"
+            )));
+        }
+        let pk_field_id = fields
+            .iter()
+            .find(|field| field.is_primary_key)
+            .map(|field| field.field_id);
+
+        let mut columns = Vec::with_capacity(fields.len() + if include_system { 2 } else { 0 });
+        if include_system {
+            columns.push(OutputColumn {
+                name: "__row_id".to_string(),
+                source: ColumnSource::RowId,
+                target: TargetKind::BigInt,
+            });
+            columns.push(OutputColumn {
+                name: "__timestamp".to_string(),
+                source: ColumnSource::Timestamp,
+                target: TargetKind::BigInt,
+            });
+        }
+        for field in fields {
+            let target = schema::target_kind(&field)?;
+            columns.push(OutputColumn {
+                name: field.name.clone(),
+                source: ColumnSource::Field(field),
+                target,
+            });
+        }
+
+        bind_handle.set_order(OrderPreservation::None)?;
+        for column in &columns {
+            let logical = logical_type_for(context, &column.target)?;
+            bind_handle.add_result_column(&column.name, &logical)?;
+        }
+
+        Ok(BindData {
+            columns,
+            split_source,
+            collection_arg,
+            apply_deletes,
+            pk_field_id,
+            dir,
+        })
     }
 
     fn init_global_state(
@@ -313,100 +380,6 @@ impl TableClaimBatchCallbacks for ScanFunction {
         local.cursor = None;
         Ok(true)
     }
-}
-
-// --- bind -------------------------------------------------------------------
-
-/// Shared bind tail for both overloads: everything after the backup
-/// directory is known. `collection` and the named options sit one slot earlier
-/// in the two-argument (`path`) form.
-fn bind_after_dir(
-    context: &Context,
-    arguments: &BindArguments<'_>,
-    dir: &str,
-    collection_index: usize,
-    bind_handle: BindFunctionHandle<'_>,
-) -> Result<BindData> {
-    let collection = constant_string(arguments, collection_index, "collection")?;
-    let apply_deletes = optional_bool(arguments, collection_index + 1, "apply_deletes", true)?;
-    let include_system = optional_bool(arguments, collection_index + 2, "include_system", false)?;
-    bind_impl(
-        context,
-        dir,
-        &collection,
-        apply_deletes,
-        include_system,
-        bind_handle,
-    )
-}
-
-fn bind_impl(
-    context: &Context,
-    dir: &str,
-    collection_arg: &str,
-    apply_deletes: bool,
-    include_system: bool,
-    bind_handle: BindFunctionHandle<'_>,
-) -> Result<BindData> {
-    let fs = FileSystem::new(context)?;
-    let backup_meta = read_backup_meta(
-        &fs,
-        dir,
-        Some("milvus_backup_scan(root_path, backup_name, collection)"),
-    )?;
-    let is_snapshot = backup_meta.is_snapshot();
-
-    let colls = read_required_collections(&fs, dir, is_snapshot)?;
-    let target = resolve_collection(&colls, collection_arg)?;
-    let split_source = SplitSource::from_collection(is_snapshot, collection_arg, target)?;
-
-    let fields =
-        schema::parse_fields(target.schema.as_ref().and_then(|schema| schema.fields.as_deref()))?;
-    if fields.is_empty() {
-        return Err(Error::invalid_input(format!(
-            "collection {collection_arg} has an empty schema"
-        )));
-    }
-    let pk_field_id = fields
-        .iter()
-        .find(|field| field.is_primary_key)
-        .map(|field| field.field_id);
-
-    let mut columns: Vec<OutputColumn> = Vec::new();
-    if include_system {
-        columns.push(OutputColumn {
-            name: "__row_id".to_string(),
-            source: ColumnSource::RowId,
-            target: TargetKind::BigInt,
-        });
-        columns.push(OutputColumn {
-            name: "__timestamp".to_string(),
-            source: ColumnSource::Timestamp,
-            target: TargetKind::BigInt,
-        });
-    }
-    for field in &fields {
-        columns.push(OutputColumn {
-            name: field.name.clone(),
-            source: ColumnSource::Field(field.clone()),
-            target: schema::target_kind(field)?,
-        });
-    }
-
-    bind_handle.set_order(OrderPreservation::None)?;
-    for column in &columns {
-        let logical = logical_type_for(context, &column.target)?;
-        bind_handle.add_result_column(&column.name, &logical)?;
-    }
-
-    Ok(BindData {
-        columns,
-        split_source,
-        collection_arg: collection_arg.to_string(),
-        apply_deletes,
-        pk_field_id,
-        dir: dir.to_string(),
-    })
 }
 
 /// Build a tombstone map from a set of backup-relative deltalog candidate lists.
